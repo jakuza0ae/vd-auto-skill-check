@@ -7,6 +7,7 @@ import mmap
 import struct
 import time
 import zlib
+import os
 from pathlib import Path
 
 SHM_MAGIC = 0x56444C59
@@ -15,6 +16,16 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 BGRA_FORMATS = {44, 50}  # VK_FORMAT_B8G8R8A8_UNORM/SRGB
 RGBA_FORMATS = {37, 43}  # VK_FORMAT_R8G8B8A8_UNORM/SRGB
 DEFAULT_SHM = Path.home() / ".var/app/org.vinegarhq.Sober/data/vulkan/vd_layer_shm.dat"
+
+
+def default_shm_path() -> Path:
+    explicit = os.environ.get("VD_SHM_PATH")
+    if explicit:
+        return Path(explicit).expanduser()
+    layer_dir = os.environ.get("VD_LAYER_DIR")
+    if layer_dir:
+        return Path(layer_dir).expanduser() / "vd_layer_shm.dat"
+    return DEFAULT_SHM
 
 
 def png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -88,7 +99,7 @@ def snapshot(shm_path: Path, retries: int = 50):
 
 def main():
     parser = argparse.ArgumentParser(description="Save latest VD Vulkan ROI to PNG")
-    parser.add_argument("--shm", type=Path, default=DEFAULT_SHM)
+    parser.add_argument("--shm", type=Path, default=default_shm_path())
     parser.add_argument("--output", type=Path, default=Path("/tmp/vd-roi.png"))
     args = parser.parse_args()
     snap = snapshot(args.shm)

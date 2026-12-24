@@ -7,7 +7,7 @@ import pytest
 
 from vd.engine import Engine
 from vd.image_io import read_image
-from vd.vision import Detector, ScaleFallbackDetector, retained_target
+from vd.vision import Arc, Detector, Measurement, Needle, ScaleFallbackDetector, retained_target
 
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'skillcheck_20261024.png'
@@ -178,6 +178,28 @@ def test_screenshot_without_the_prompt_does_not_acquire_from_ring_alone():
     assert measured.prompt_score < .80
 
 
+def test_prompt_required_skips_polar_sampling_but_keeps_the_accepted_measurement(monkeypatch):
+    baseline = Detector()
+    solver = Detector(require_prompt=True)
+    visible = updated_frame()
+    hint = (122., 106.5)
+
+    assert solver.measure(visible, 1.0, center_hint=hint) == baseline.measure(visible, 1.0, center_hint=hint)
+
+    lost = visible.copy()
+    lost[87:126, 85:160] = 0
+    diagnostic = baseline.measure(lost, 1.02, center_hint=hint)
+    assert diagnostic.prompt_score < .80
+    assert diagnostic.great is not None and diagnostic.candidates
+
+    def reject_polar_sampling(*_args, **_kwargs):
+        pytest.fail('Rejected prompt must return before polar sampling')
+
+    monkeypatch.setattr(solver, '_sample', reject_polar_sampling)
+    measured = solver.measure(lost, 1.02, center_hint=hint)
+    assert measured == Measurement(1.02, hint, diagnostic.prompt_score, None, None, (), 'NO_PROMPT')
+
+
 @pytest.mark.parametrize('angle', (156, 158.5, 160))
 def test_new_arrow_occlusion_retains_previously_observed_white_sector(angle):
     detector = Detector()
@@ -208,6 +230,59 @@ def test_new_arrow_does_not_hide_a_real_target_relocation():
     assert tracked.great is not None
     assert tracked.great_source == 'MEASURED'
     assert tracked.great.center == pytest.approx(35, abs=2)
+
+
+def test_frozen_needle_and_red_scenery_do_not_start_a_second_frenzy_check():
+    # Archived run 20261122_110535_011800, checks 144 and 145. The media
+    # and decision times are relative to the original keydown.
+    white = Arc(71.092, 10.702)
+    dark = Arc(82.751, 42.778)
+    center = (158., 120.5)
+    engine = Engine(lead_seconds=0, seed_confirmed_motion=True)
+
+    def frame(at, great, good, angle, width, other=None):
+        needles = (Needle(angle, 94, .72, 67, width),)
+        if other is not None:
+            needles += (Needle(other, 30, .78, 17, 3),)
+        return Measurement(at, center, .974, great, good, needles, 'OK')
+
+    engine.observe(frame(.95, white, dark, 58.44, 4.5), now=.95)
+    engine.observe(frame(.98, white, dark, 69.44, 4.5), now=.98)
+    assert engine.poll(1.) is not None
+
+    for at, now, start, width, needle, needle_width, other in (
+        (.996289, 1.009402, 76.644, 5.096, 74.682, 4., 281.076),
+        (1.006569, 1.020722, 71.163, 5.488, 77.339, 4.5, 282.709),
+        (1.018658, 1.052999, 71.163, 5.488, 77.346, 4.5, 284.071),
+        (1.048072, 1.062308, 71.147, 5.503, 77.339, 4.5, 287.572),
+    ):
+        raw = frame(at, Arc(start, width), Arc(82.818, 42.712), needle, needle_width, other)
+        tracked = retained_target(raw, great=engine.target, good=engine.good, center=engine.center)
+        assert tracked.candidates == raw.candidates
+        engine.observe(tracked, now=now)
+        engine.poll(now)
+
+    assert [event['kind'] for event in engine.take_events()] == ['BEGIN', 'PRESS_CLAIM']
+    assert engine.target == white
+    assert engine.generation == 1
+
+    actual_shift = frame(1.07, Arc(104, 10), Arc(115, 42), 82, 4.5, 289)
+    engine.observe(retained_target(actual_shift, great=engine.target, good=engine.good,
+                                   center=engine.center), now=1.08)
+    assert engine.generation == 2
+    assert engine.chain == 2
+    assert engine.target == actual_shift.great
+
+
+@pytest.mark.parametrize('other,good', [(78, Arc(83,42)), (282, Arc(88,42)), (282, None)])
+def test_multi_needle_retention_requires_unique_boundary_evidence_and_unchanged_dark_arc(other, good):
+    center = (158., 120.5)
+    raw = Measurement(1., center, .974, Arc(71,5.5), good,
+                      (Needle(77,94,.72,67,4.5), Needle(other,30,.78,17,3)), 'OK')
+
+    tracked = retained_target(raw, great=Arc(71,10.7), good=Arc(83,42), center=center)
+
+    assert tracked is raw
 
 
 def test_new_prompt_and_arrow_drive_one_great_claim_with_fake_motion():

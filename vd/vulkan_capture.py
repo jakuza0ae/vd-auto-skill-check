@@ -20,10 +20,28 @@ SHM_VERSION = 3
 STATUS_CAPTURE_ENABLED = 1 << 2
 STATUS_PIXELS_READY = 1 << 3
 HEADER_FORMAT = "=IIIIIIQQQfIIIIIII64sIIIIIII4xQQQQQQ80s"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
+HEADER = struct.Struct(HEADER_FORMAT)
+HEADER_SIZE = HEADER.size
 BGRA_FORMATS = {44, 50}  # VK_FORMAT_B8G8R8A8_UNORM/SRGB
 RGBA_FORMATS = {37, 43}  # VK_FORMAT_R8G8R8A8_UNORM/SRGB
 DEFAULT_SHM = Path.home() / ".var" / "app" / "org.vinegarhq.Sober" / "data" / "vulkan" / "vd_layer_shm.dat"
+RAW_ROI = (832, 412, 256, 256)
+MIN_UI_SCALE = .5
+MAX_UI_SCALE = 1.5
+FINE_POLL_SECONDS = .001
+IDLE_POLL_SECONDS = .002
+PREDICTED_POLL_SECONDS = .00075
+
+
+def default_shm_path():
+    """Return the SHM path selected by the launcher profile."""
+    explicit = os.environ.get("VD_SHM_PATH")
+    if explicit:
+        return Path(explicit).expanduser()
+    layer_dir = os.environ.get("VD_LAYER_DIR")
+    if layer_dir:
+        return Path(layer_dir).expanduser() / "vd_layer_shm.dat"
+    return DEFAULT_SHM
 
 
 class _CaptureProcessState:
@@ -41,8 +59,8 @@ class VulkanCapture:
 
     The layer publishes a physical-resolution center ROI. This reader converts the
     swapchain's 4-byte pixel format to BGR and places those pixels into the solver's
-    canonical 320x240 frame using center crop/padding only. It never rescales the
-    game UI, so the detector keeps the physical UI scale reported by the layer.
+    canonical 320x240 frame using center crop/padding only. A configured nondefault
+    UI scale uses the full 256x256 physical crop to keep the outer ring visible.
 
     It also exposes the same publication/liveness surface as PortalCapture
     (cv/latest/error/proc/stopping), because vd.dispatch intentionally verifies the
@@ -50,7 +68,8 @@ class VulkanCapture:
     """
 
     def __init__(self, roi=None, *, synthetic=False, fps=60, priority=5,
-                 source="vulkan", normalize_window_scale=False, shm_path=None):
+                 source="vulkan", normalize_window_scale=False, shm_path=None,
+                 ui_scale=1.0):
         if source != "vulkan":
             raise ValueError("VulkanCapture requires source='vulkan'")
         if synthetic:
@@ -64,9 +83,13 @@ class VulkanCapture:
         if roi is not None and tuple(roi) != DEFAULT_ROI:
             raise ValueError("Vulkan capture currently uses the canonical solver ROI")
 
-        self.roi = DEFAULT_ROI
-        self.ui_scale = 1.0
-        self.shm_path = Path(shm_path) if shm_path is not None else DEFAULT_SHM
+        self.ui_scale = float(ui_scale)
+        if not MIN_UI_SCALE <= self.ui_scale <= MAX_UI_SCALE:
+            raise ValueError(f"Vulkan UI scale must be in [{MIN_UI_SCALE:g}, {MAX_UI_SCALE:g}]")
+        self.roi = DEFAULT_ROI if self.ui_scale == 1.0 else RAW_ROI
+        self.detector_roi_offset = (self.roi[0]-DEFAULT_ROI[0], self.roi[1]-DEFAULT_ROI[1])
+        self.physical_roi = None
+        self.shm_path = Path(shm_path).expanduser() if shm_path is not None else default_shm_path()
         self.cv = threading.Condition()
         self.error = None
         self.latest = None
@@ -74,6 +97,8 @@ class VulkanCapture:
         self.proc = _CaptureProcessState(self)
         self._file = None
         self._mapping = None
+        self._mapping_identity = None
+        self._mapping_check_at = 0.0
         self._lease_file = None
         self._lease_stop = threading.Event()
         self._lease_thread = None
@@ -83,6 +108,7 @@ class VulkanCapture:
         self._sequence_offset = 0
         self._last_snapshot_sequence = -1
         self.dispatch_deadline = None
+        self.defer_conversion_until = None
 
     def _ensure_lease(self):
         if self._lease_file is not None:
@@ -143,7 +169,7 @@ class VulkanCapture:
 
     def has_newer(self, sequence):
         mm=self._mapping
-        if mm is None:
+        if mm is None or not self._mapping_is_current():
             return True
         try:
             first=struct.unpack_from('=I',mm,20)[0]
@@ -160,16 +186,18 @@ class VulkanCapture:
 
     def prediction_current(self, frame):
         mm=self._mapping
-        if mm is None:
+        if mm is None or self.error:
             return False
         try:
             first=struct.unpack_from('=I',mm,20)[0]
-            flags=struct.unpack_from('=I',mm,12)[0]
+            magic,version,size,flags=struct.unpack_from('=IIII',mm)
             epoch=(struct.unpack_from('=I',mm,16)[0],struct.unpack_from('=Q',mm,24)[0])
             generation=struct.unpack_from('=Q',mm,200)[0]
             second=struct.unpack_from('=I',mm,20)[0]
             return bool(not first&1 and first==second and flags & STATUS_PIXELS_READY
-                and epoch==frame.source_epoch and generation==frame.source_generation)
+                and (magic,version,size)==(SHM_MAGIC,SHM_VERSION,HEADER_SIZE)
+                and epoch==frame.source_epoch and generation==frame.source_generation
+                and self._mapping_is_current())
         except (ValueError,struct.error):
             return False
 
@@ -188,20 +216,42 @@ class VulkanCapture:
         if self._file is not None:
             self._file.close()
             self._file = None
+        self._mapping_identity = None
+
+    def _mapping_is_current(self):
+        try:
+            stat = self.shm_path.stat()
+        except OSError:
+            return False
+        return (stat.st_dev, stat.st_ino) == self._mapping_identity
 
     def _ensure_mapping(self):
+        now = time.monotonic()
         if self._mapping is not None:
-            return True
+            if now < self._mapping_check_at:
+                return True
+            if self._mapping_is_current():
+                self._mapping_check_at = now + .010
+                return True
+            self._close_mapping()
         try:
             f = self.shm_path.open("rb")
-            if self.shm_path.stat().st_size < HEADER_SIZE:
+        except (FileNotFoundError, OSError, ValueError):
+            return False
+        try:
+            stat = os.fstat(f.fileno())
+            size = stat.st_size
+            if size < HEADER_SIZE:
                 f.close()
                 return False
-            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        except (FileNotFoundError, OSError, ValueError):
+            mm = mmap.mmap(f.fileno(), size, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            f.close()
             return False
         self._file = f
         self._mapping = mm
+        self._mapping_identity = (stat.st_dev, stat.st_ino)
+        self._mapping_check_at = now + .010
         return True
 
     def _snapshot(self, after=-1, deadline=None):
@@ -216,22 +266,28 @@ class VulkanCapture:
             if attempt and deadline is not None and time.monotonic()>=deadline:
                 return None
             try:
-                header = bytes(mm[:HEADER_SIZE])
-                values = struct.unpack(HEADER_FORMAT, header)
+                seq1 = struct.unpack_from("=I", mm, 20)[0]
+                if seq1 & 1:
+                    continue
+                values = HEADER.unpack_from(mm)
+                seq_header = struct.unpack_from("=I", mm, 20)[0]
             except (ValueError, struct.error):
                 self._close_mapping()
                 return None
 
-            magic, version, struct_size, flags, _pid, seq1 = values[:6]
+            magic, version, struct_size, flags, _pid, sequence_in_header = values[:6]
+            if seq1 != sequence_in_header or seq1 != seq_header:
+                continue
+            if magic == 0:
+                # Older producers can briefly clear magic before resetting the remaining header.
+                return None
             if magic != SHM_MAGIC:
                 raise RuntimeError("VD Vulkan shared-memory magic not found")
             if version != SHM_VERSION or struct_size != HEADER_SIZE:
                 raise RuntimeError(
                     f"VD Vulkan layer v{SHM_VERSION} required (found v{version}, size={struct_size}). "
-                    "Close Sober manually and start it again using ./start-vulkan-sober.sh."
+                    "Close Sober manually, or restart the launcher with the matching VD layer profile."
                 )
-            if seq1 & 1:
-                continue
             if not (flags & STATUS_CAPTURE_ENABLED) or not (flags & STATUS_PIXELS_READY):
                 return None
 
@@ -269,57 +325,68 @@ class VulkanCapture:
                 )
         return None
 
-    @staticmethod
-    def _center_crop_or_pad(image, target_w, target_h):
-        height, width = image.shape[:2]
-
-        if width > target_w:
-            x = (width - target_w) // 2
-            image = image[:, x:x + target_w]
-        if height > target_h:
-            y = (height - target_h) // 2
-            image = image[y:y + target_h, :]
-
-        height, width = image.shape[:2]
-        if (width, height) == (target_w, target_h):
-            return np.array(image, copy=True)
-
-        output = np.zeros((target_h, target_w, image.shape[2]), dtype=image.dtype)
-        x = max(0, (target_w - width) // 2)
-        y = max(0, (target_h - height) // 2)
-        output[y:y + height, x:x + width] = image
-        return output
-
     def _to_bgr(self, snapshot):
         _x, _y, width, height = snapshot["roi"]
         pixels = np.frombuffer(snapshot["raw"], np.uint8).reshape(height, width, 4)
         vk_format = snapshot["format"]
         if vk_format in BGRA_FORMATS:
-            bgr = cv2.cvtColor(pixels,cv2.COLOR_BGRA2BGR)
+            conversion = cv2.COLOR_BGRA2BGR
         elif vk_format in RGBA_FORMATS:
-            bgr = cv2.cvtColor(pixels,cv2.COLOR_RGBA2BGR)
+            conversion = cv2.COLOR_RGBA2BGR
         else:
             raise RuntimeError(f"Unsupported Vulkan swapchain format: {vk_format}")
 
-        target_w, target_h = DEFAULT_ROI[2:]
-        bgr = self._center_crop_or_pad(bgr, target_w, target_h)
-        self.ui_scale = 1.0
+        target_w, target_h = self.roi[2:]
+        if self.roi == RAW_ROI and (width, height) != (target_w, target_h):
+            raise RuntimeError("Configured Vulkan UI scale requires the full 256x256 capture ROI")
+        w, h = min(width, target_w), min(height, target_h)
+        left, top = (width - w) // 2, (height - h) // 2
+        pixels = pixels[top:top + h, left:left + w]
+        if (w, h) == (target_w, target_h):
+            bgr = cv2.cvtColor(pixels, conversion)
+        else:
+            bgr = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+            x, y = (target_w - w) // 2, (target_h - h) // 2
+            cv2.cvtColor(pixels, conversion, dst=bgr[y:y + h, x:x + w])
         bgr.flags.writeable = False
         return bgr
 
-    def set_dispatch_deadline(self, deadline):
-        self.dispatch_deadline=deadline
+    def set_dispatch_deadline(self, deadline, *, defer_conversion_until=None):
+        self.dispatch_deadline = deadline
+        self.defer_conversion_until = defer_conversion_until
 
     def next(self, after=-1, timeout=1.0):
         if hasattr(self,'_lease_file'):
             self._ensure_lease()
         deadline = time.monotonic() + timeout
-        fine_window=(.001 if timeout<=.001 or getattr(self,'dispatch_deadline',None) is not None else 0)
+        dispatch_deadline = getattr(self, 'dispatch_deadline', None)
+        polling_interval = IDLE_POLL_SECONDS if dispatch_deadline is None else PREDICTED_POLL_SECONDS
+        fine_window = FINE_POLL_SECONDS if timeout <= FINE_POLL_SECONDS else 0
+        if dispatch_deadline is not None and dispatch_deadline <= deadline:
+            deadline = dispatch_deadline
+            fine_window = FINE_POLL_SECONDS
         while not self.stopping:
+            if self.error:
+                raise RuntimeError(self.error)
             snapshot = self._snapshot(after=after,deadline=deadline)
             if snapshot is not None and snapshot["count"] > after:
                 received = time.monotonic()
+                if (dispatch_deadline is not None and self.defer_conversion_until is not None
+                        and received <= self.defer_conversion_until
+                        and abs(dispatch_deadline-received) <= FINE_POLL_SECONDS
+                        and self.latest is not None and self.latest.sequence == after
+                        and self.latest.pts_ns is not None
+                        and snapshot['timestamp_ns'] > self.latest.pts_ns
+                        and (snapshot['source_epoch'], snapshot['generation']) ==
+                            (self.latest.source_epoch, self.latest.source_generation)):
+                    # The preceding frame is still eligible for the runtime's final gate.
+                    # Leave this snapshot available to read again after the timer.
+                    reserve_until = min(deadline, dispatch_deadline)
+                    while not self.stopping and time.monotonic() < reserve_until:
+                        pass
+                    return None
                 image = self._to_bgr(snapshot)
+                self.physical_roi = snapshot["roi"]
                 timestamp_ns = snapshot["timestamp_ns"]
                 frame = Frame(
                     sequence=snapshot["count"],
@@ -351,7 +418,7 @@ class VulkanCapture:
             # Longer capture waits still sleep to keep idle CPU use low.
             remaining=deadline-now
             if remaining>fine_window:
-                time.sleep(min(.002,remaining-fine_window))
+                time.sleep(min(polling_interval,remaining-fine_window))
         return None
 
     def close(self, *, fast=False):
@@ -364,13 +431,18 @@ class VulkanCapture:
         if getattr(self,'_lease_thread',None) is not None:
             self._lease_stop.set()
             self._lease_thread.join(timeout=.5)
-        if getattr(self,'_lease_file',None) is not None:
-            try:
-                os.pwrite(self._lease_file.fileno(),struct.pack('=Q',0),8)
-            finally:
-                self._lease_file.close()
-                self._lease_file=None
-        self._close_mapping()
+        try:
+            if getattr(self,'_lease_file',None) is not None:
+                try:
+                    os.pwrite(self._lease_file.fileno(),struct.pack('=Q',0),8)
+                finally:
+                    self._lease_file.close()
+                    self._lease_file=None
+        except OSError:
+            if self.error is None:
+                raise
+        finally:
+            self._close_mapping()
 
     def __enter__(self):
         self._ensure_lease()

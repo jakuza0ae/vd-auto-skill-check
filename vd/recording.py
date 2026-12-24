@@ -13,7 +13,9 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
 
 import cv2
 
@@ -23,6 +25,7 @@ from .image_io import read_image
 FORMAT='vd-video-v2'
 LEGACY_FORMAT='vd-roi-v1'
 VIDEO_NAME='frames.mp4'
+ENCODER_PIPE_TIMEOUT=.5
 
 
 def source_digest():
@@ -51,6 +54,55 @@ def _ffmpeg_encoder():
     return ffmpeg,'mpeg4'
 
 
+class _EncoderWatchdog:
+    """Unblock the writer by ending its own encoder if a pipe call stalls."""
+
+    def __init__(self, proc):
+        self.proc=proc
+        self.cv=threading.Condition()
+        self.deadline=None
+        self.expired=False
+        self.closed=False
+        self.thread=threading.Thread(target=self._watch,name='VD-encoder-watchdog',daemon=True)
+        self.thread.start()
+
+    def _watch(self):
+        with self.cv:
+            while not self.closed:
+                if self.deadline is None:
+                    self.cv.wait()
+                    continue
+                remaining=self.deadline-time.monotonic()
+                if remaining>0:
+                    self.cv.wait(remaining)
+                    continue
+                self.expired=True
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                return
+
+    def call(self, operation, *args):
+        with self.cv:
+            self.deadline=time.monotonic()+ENCODER_PIPE_TIMEOUT
+            self.cv.notify()
+        try:
+            return operation(*args)
+        finally:
+            with self.cv:
+                self.deadline=None
+                self.cv.notify()
+                if self.expired:
+                    raise TimeoutError(f'Video encoder pipe stalled for {ENCODER_PIPE_TIMEOUT:g} s')
+
+    def close(self):
+        with self.cv:
+            self.closed=True
+            self.cv.notify()
+        self.thread.join()
+
+
 class Recorder:
     def __init__(self, directory, *, metadata, capacity=120, record_video=True):
         self.directory=Path(directory)
@@ -67,9 +119,11 @@ class Recorder:
         self.events_dropped=0
         self.events_written=0
         self.error=None
+        self.video_error=None
         self.closed=False
         self.interrupted=False
         self.writer_proc=None
+        self.writer_finished=False
         self._write_manifest(dict(self.metadata,complete=False,writer_complete=False,
                                   recording_state='started'))
         self.thread=threading.Thread(target=self._write,name='VD-recording',daemon=True)
@@ -114,19 +168,20 @@ class Recorder:
             self.queue.put_nowait(item)
         except queue.Full:
             with self.queue.mutex:
-                video=next((i for i,queued in enumerate(self.queue.queue)
-                            if queued is not None and queued[0] is not None),None)
-                if video is None:
-                    self.events_dropped+=1
-                    return
-                del self.queue.queue[video]
-                self.queue.unfinished_tasks-=1
-                self.dropped+=1
+                if len(self.queue.queue)>=self.queue.maxsize:
+                    frame_index=next((i for i,queued in enumerate(self.queue.queue)
+                                     if queued is not None and queued[0] is not None),None)
+                    if frame_index is None:
+                        self.events_dropped+=1
+                        return
+                    del self.queue.queue[frame_index]
+                    self.queue.unfinished_tasks-=1
+                    self.dropped+=1
                 self.queue.queue.append(item)
                 self.queue.unfinished_tasks+=1
                 self.queue.not_empty.notify()
 
-    def _start_encoder(self,image):
+    def _start_encoder(self,image, *, stderr=subprocess.PIPE):
         if image.ndim!=3 or image.shape[2]!=3:
             raise ValueError('Recorder expects BGR images')
         height,width=image.shape[:2]
@@ -144,7 +199,7 @@ class Recorder:
             command += ['-c:v','mpeg4','-threads:v','1','-q:v','3','-pix_fmt','yuv420p']
         command += [str(self.directory/VIDEO_NAME)]
         proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE)
+                              stderr=stderr)
         if hasattr(os,'setpriority'):
             try:
                 os.setpriority(os.PRIO_PROCESS,proc.pid,
@@ -156,8 +211,39 @@ class Recorder:
         self.metadata['video_nominal_fps']=fps
         return proc,(height,width)
 
+    @staticmethod
+    def _discard_encoder(proc):
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    def _disable_video(self, error, proc, diagnostics):
+        self._discard_encoder(proc)
+        detail=''
+        if diagnostics is not None:
+            try:
+                end=diagnostics.seek(0, os.SEEK_END)
+                diagnostics.seek(max(0,end-4096))
+                detail=diagnostics.read().decode(errors='replace').strip()
+            except OSError:
+                pass
+        self.video_error=str(error)+(': '+detail if detail else '')
+        self.record_video=False
+        self.metadata.update(video=None,video_recorded=False)
+
     def _write(self):
         proc=None
+        watchdog=None
+        diagnostics=None
         shape=None
         try:
             with (self.directory/'frames.jsonl').open('x') as log, \
@@ -172,49 +258,51 @@ class Recorder:
                         events.flush()
                         self.events_written+=1
                         continue
-                    if image is False:
-                        log.write(json.dumps(row,allow_nan=False,separators=(',',':'))+'\n')
-                        log.flush()
-                        self.written+=1
-                        continue
-                    if proc is None:
-                        proc,shape=self._start_encoder(image)
-                        self.writer_proc=proc
-                    if image.shape[:2]!=shape:
-                        raise ValueError(f'Frame size changed from {shape[::-1]} to {image.shape[1::-1]}')
-                    try:
-                        proc.stdin.write(image.tobytes(order='C'))
-                    except (BrokenPipeError,OSError) as exc:
-                        detail=proc.stderr.read().decode(errors='replace').strip() if proc.stderr else ''
-                        raise OSError('Video encoder failed'+(': '+detail if detail else '')) from exc
-                    row['video_frame']=self.written
+                    if image is not False and self.record_video:
+                        try:
+                            if proc is None:
+                                diagnostics=tempfile.TemporaryFile()
+                                proc,shape=self._start_encoder(image,stderr=diagnostics)
+                                self.writer_proc=proc
+                                watchdog=_EncoderWatchdog(proc)
+                            if image.shape[:2]!=shape:
+                                raise ValueError(f'Frame size changed from {shape[::-1]} to {image.shape[1::-1]}')
+                            watchdog.call(proc.stdin.write,image.tobytes(order='C'))
+                            row['video_frame']=self.written
+                        except (OSError,ValueError) as exc:
+                            self._disable_video(exc,proc,diagnostics)
+                            proc=None
+                            if watchdog is not None:
+                                watchdog.close()
+                                watchdog=None
+                            if diagnostics is not None:
+                                diagnostics.close()
+                                diagnostics=None
                     log.write(json.dumps(row,allow_nan=False,separators=(',',':'))+'\n')
+                    if not self.record_video:
+                        log.flush()
                     self.written+=1
-                if proc is not None and not self.interrupted:
-                    proc.stdin.close()
-                    stderr=proc.stderr.read().decode(errors='replace').strip() if proc.stderr else ''
-                    code=proc.wait(timeout=30)
-                    if code:
-                        raise OSError(f'Video encoder exited {code}'+(': '+stderr if stderr else ''))
-                elif proc is not None:
-                    proc.stdin.close()
+                if proc is not None:
                     try:
-                        code=proc.wait(timeout=.25)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        code=proc.wait(timeout=.2)
-                    stderr=proc.stderr.read().decode(errors='replace').strip() if proc.stderr else ''
-                    if code and not self.interrupted:
-                        raise OSError(f'Video encoder exited {code}'+(': '+stderr if stderr else ''))
+                        watchdog.call(proc.stdin.close)
+                        code=proc.wait(timeout=.25 if self.interrupted else 30)
+                        if code:
+                            raise OSError(f'Video encoder exited {code}')
+                    except (OSError,subprocess.TimeoutExpired) as exc:
+                        if self.interrupted:
+                            self._discard_encoder(proc)
+                            return
+                        self._disable_video(exc,proc,diagnostics)
+            self.writer_finished=True
         except Exception as exc:
             if not self.interrupted:
                 self.error=str(exc)
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
+            self._discard_encoder(proc)
+        finally:
+            if watchdog is not None:
+                watchdog.close()
+            if diagnostics is not None:
+                diagnostics.close()
 
     def close(self, *, interrupted=False):
         if self.closed:
@@ -226,10 +314,12 @@ class Recorder:
             self.metadata['runtime_error']='KeyboardInterrupt'
             with self.queue.mutex:
                 pending=list(self.queue.queue)
-                frame_indexes=[i for i,item in enumerate(pending) if item[0] is not None]
-                keep_frames=set(frame_indexes[-8:])
-                pending=[item for i,item in enumerate(pending)
-                         if item[0] is None or i in keep_frames]
+                if self.record_video:
+                    frame_indexes=[i for i,item in enumerate(pending) if item[0] is not None]
+                    keep_frames=set(frame_indexes[-8:])
+                    pending=[item for i,item in enumerate(pending)
+                             if item[0] is None or i in keep_frames]
+                    self.dropped+=len(frame_indexes)-len(keep_frames)
                 self.queue.queue.clear()
                 self.queue.queue.extend(pending)
                 self.queue.queue.append(None)
@@ -246,14 +336,17 @@ class Recorder:
                 except queue.Full:
                     continue
             self.thread.join()
-        writer_complete=self.error is None and self.dropped==0 and self.events_dropped==0
+        writer_complete=(self.writer_finished and self.error is None
+                         and self.dropped==0 and self.events_dropped==0)
         video_path=self.directory/VIDEO_NAME
         result=dict(self.metadata,frames_written=self.written,frames_dropped=self.dropped,
                     events_written=self.events_written,events_dropped=self.events_dropped,
                     video_bytes=video_path.stat().st_size if video_path.exists() else 0,
+                    video_error=self.video_error,
                     writer_error=self.error,
                     writer_complete=writer_complete,
-                    complete=(writer_complete and not self.metadata.get('runtime_error')
+                    complete=(writer_complete and self.video_error is None
+                              and not self.metadata.get('runtime_error')
                               and self.metadata.get('capture_sequences_skipped',0)==0))
         result['recording_state']='closed'
         self._write_manifest(result)
@@ -265,6 +358,75 @@ class Recorder:
 
     def __exit__(self,exc_type,*exc):
         self.close(interrupted=exc_type is not None and issubclass(exc_type,KeyboardInterrupt))
+
+
+class ConsoleEvents:
+    """Best-effort live output, independent of capture and the recording writer."""
+
+    def __init__(self, stream, capacity=64):
+        self.queue=queue.Queue(maxsize=capacity)
+        self.closed=threading.Event()
+        self.enqueued=0
+        self.written=0
+        self.dropped=0
+        self.error=None
+        self.thread=None
+        try:
+            fd=os.dup(stream.fileno())
+        except (AttributeError, OSError, ValueError) as exc:
+            self.error=str(exc)
+            return
+        # Write through an owned descriptor so a stuck write never locks the
+        # Python stdout buffer during interpreter shutdown.
+        self.thread=threading.Thread(target=self._write,args=(fd,),
+                                     name='VD-console',daemon=True)
+        try:
+            self.thread.start()
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def submit(self, event):
+        if self.error is not None:
+            self.dropped+=1
+            return
+        try:
+            self.queue.put_nowait(event)
+        except queue.Full:
+            self.dropped+=1
+        else:
+            self.enqueued+=1
+
+    def _write(self, fd):
+        try:
+            while not (self.closed.is_set() and self.queue.empty()):
+                event=self.queue.get()
+                if event is None:
+                    return
+                remaining=memoryview((json.dumps(event)+'\n').encode('ascii'))
+                while remaining:
+                    count=os.write(fd,remaining)
+                    if count==0:
+                        raise OSError('Console write made no progress')
+                    remaining=remaining[count:]
+                self.written+=1
+        except (OSError, TypeError, ValueError) as exc:
+            self.error=str(exc)
+        finally:
+            os.close(fd)
+
+    def close(self):
+        self.closed.set()
+        if self.thread is not None:
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self.thread.join(timeout=.1)
+        written=self.written
+        return dict(written=written,dropped=self.dropped,pending=self.enqueued-written,
+                    stalled=self.thread is not None and self.thread.is_alive(),
+                    error=self.error)
 
 
 def _read_legacy(directory):
@@ -314,6 +476,8 @@ def read_recording(directory):
         yield from _read_legacy(directory)
         return
     if fmt==FORMAT:
+        if manifest.get('video_error'):
+            raise ValueError('Recording video unavailable: '+manifest['video_error'])
         if not manifest.get('video_recorded',True):
             raise ValueError('This events-only recording has no video frames to replay')
         yield from _read_video(directory,manifest)

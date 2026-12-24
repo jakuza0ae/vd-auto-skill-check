@@ -1,18 +1,31 @@
 import mmap
+import os
 from pathlib import Path
 import struct
 import time
 
 import numpy as np
+import pytest
 
 from vd.capture import DEFAULT_ROI
-from vd.vulkan_capture import VulkanCapture
+from vd.vulkan_capture import VulkanCapture, default_shm_path
 
 
 HEADER_FORMAT = "=IIIIIIQQQfIIIIIII64sIIIIIII4xQQQQQQ80s"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 MAGIC = 0x56444C59
 VERSION = 3
+
+
+def test_vulkan_capture_default_path_follows_launcher_profile(tmp_path, monkeypatch):
+    layer_dir = tmp_path / "quadra-vulkan"
+    monkeypatch.setenv("VD_LAYER_DIR", str(layer_dir))
+    monkeypatch.delenv("VD_SHM_PATH", raising=False)
+    assert default_shm_path() == layer_dir / "vd_layer_shm.dat"
+
+    explicit = tmp_path / "explicit.dat"
+    monkeypatch.setenv("VD_SHM_PATH", str(explicit))
+    assert default_shm_path() == explicit
 
 
 def write_snapshot(path: Path, *, vk_format=44, capture_count=7, capture_ts_ns=None,
@@ -110,6 +123,18 @@ def test_vulkan_capture_waits_for_new_capture_count(tmp_path):
         assert capture.next(after=first.sequence, timeout=0.02) is None
 
 
+def test_vulkan_capture_waits_for_producer_header_initialization(tmp_path):
+    shm = tmp_path / "vd_layer_shm.dat"
+    write_snapshot(shm)
+    initialized = shm.read_bytes()
+    shm.write_bytes(bytes(len(initialized)))
+
+    with VulkanCapture(shm_path=shm) as capture:
+        assert capture.next(timeout=0) is None
+        shm.write_bytes(initialized)
+        assert capture.next(timeout=0).sequence == 7
+
+
 def test_vulkan_capture_rejects_missing_pixel_ready_flag(tmp_path):
     shm = tmp_path / "vd_layer_shm.dat"
     write_snapshot(shm)
@@ -162,6 +187,31 @@ def test_consumer_lease_has_fixed_size_expires_and_excludes_second_writer(tmp_pa
     assert struct.unpack('=IIQ',lease.read_bytes())[2]==0
     with VulkanCapture(shm_path=shm) as next_capture:
         assert next_capture.next(timeout=.02) is not None
+
+
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+def test_failed_heartbeat_interrupts_pending_capture_and_closes_mapping(tmp_path, monkeypatch, fail_cleanup):
+    shm=tmp_path/'vd_layer_shm.dat'
+    write_snapshot(shm)
+    pwrite=os.pwrite
+    first_renewal=True
+
+    def failing_renewal(fd, data, offset):
+        nonlocal first_renewal
+        if offset==8 and (fail_cleanup or data!=bytes(8)):
+            if not first_renewal:
+                raise OSError('test lease unavailable')
+            first_renewal=False
+        return pwrite(fd,data,offset)
+
+    monkeypatch.setattr('vd.vulkan_capture.os.pwrite',failing_renewal)
+    with VulkanCapture(shm_path=shm) as capture:
+        frame=capture.next(timeout=.1)
+        assert frame is not None
+        with pytest.raises(RuntimeError,match='Consumer heartbeat failed: test lease unavailable'):
+            capture.next(after=frame.sequence,timeout=1.)
+        assert not capture.prediction_current(frame)
+    assert capture._mapping is None and capture._lease_file is None
 
 
 def test_v3_timing_fields_match_pixels_and_sequence(tmp_path):
@@ -228,6 +278,60 @@ def test_reader_immediately_accepts_counter_reset_from_new_producer(tmp_path):
         third=capture.next(after=second.sequence,timeout=.01)
         assert third.sequence==704
         assert third.source_present_id==4
+
+
+def test_reader_reconnects_after_producer_replaces_the_mapped_file(tmp_path):
+    shm=tmp_path/'vd_layer_shm.dat'
+    write_snapshot(shm,capture_count=700,epoch=100)
+    with VulkanCapture(shm_path=shm) as capture:
+        first=capture.next(timeout=.01)
+        replacement=tmp_path/'new_source'
+        write_snapshot(replacement,capture_count=1,epoch=200,pixel=(11,22,33,255))
+        replacement.replace(shm)
+
+        assert capture.has_newer(first.sequence)
+        assert not capture.prediction_current(first)
+        second=capture.next(after=first.sequence, timeout=.5)
+
+        assert second is not None
+        assert second.sequence==701
+        assert second.source_epoch==(3,200)
+        assert tuple(second.image[120,160])==(11,22,33)
+        assert not capture.prediction_current(first)
+        assert capture.prediction_current(second)
+
+
+def test_partial_legacy_reset_cannot_authorize_old_frame_and_can_recover(tmp_path):
+    shm=tmp_path/'vd_layer_shm.dat'
+    write_snapshot(shm,capture_count=700,epoch=100)
+    with VulkanCapture(shm_path=shm) as capture:
+        first=capture.next(timeout=.01)
+        header=bytearray(shm.read_bytes())
+        struct.pack_into('=I',header,0,0)
+        shm.write_bytes(header)
+
+        assert not capture.prediction_current(first)
+        assert capture.next(after=first.sequence,timeout=.001) is None
+
+        write_snapshot(shm,capture_count=1,epoch=200)
+        second=capture.next(after=first.sequence,timeout=.01)
+        assert second is not None
+        assert second.sequence==701
+        assert second.source_epoch==(3,200)
+
+
+def test_persistent_invalid_capture_magic_still_reports_failure(tmp_path):
+    import pytest
+    shm=tmp_path/'vd_layer_shm.dat'
+    write_snapshot(shm)
+    with VulkanCapture(shm_path=shm) as capture:
+        first=capture.next(timeout=.01)
+        header=bytearray(shm.read_bytes())
+        struct.pack_into('=I',header,0,42)
+        shm.write_bytes(header)
+
+        with pytest.raises(RuntimeError,match='shared-memory magic not found'):
+            capture.next(after=first.sequence,timeout=.5)
 
 
 def test_destroyed_swapchain_invalidates_even_without_new_capture_count(tmp_path):

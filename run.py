@@ -130,7 +130,7 @@ def main():
                                 output_idx=args.output_index)
         session_options['capture_factory']=capture_factory
     if args.mode!='capture-probe':
-        from vd.runtime import run_session, replay
+        from vd.runtime import console_output_failed, run_session, replay
         if args.mode=='replay':
             if args.recording is None:
                 parser.error('replay requires --recording')
@@ -165,12 +165,15 @@ def main():
                                recording=not args.no_recording,**session_options)
                 except KeyboardInterrupt:
                     manifest_path=directory/'manifest.json'
+                    manifest=json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
+                    if manifest and console_output_failed(manifest):
+                        return
                     print('\nStopped.',flush=True)
-                    if manifest_path.is_file():
-                        manifest=json.loads(manifest_path.read_text())
+                    if manifest is not None:
                         print(json.dumps(dict(recording=str(directory),complete=manifest.get('complete'),
                             frames_written=manifest.get('frames_written'),
                             frames_dropped=manifest.get('frames_dropped'),
+                            recording_video_error=manifest.get('video_error'),
                             capture_sequences_skipped=manifest.get('capture_sequences_skipped'),
                             capture_source=manifest.get('capture_source'),
                             capture_source_size=manifest.get('capture_source_size'),
@@ -191,7 +194,8 @@ def main():
                                video_recording=args.video_recording,
                                physical=False,learn_lead=False,
                                recording=not args.no_recording,**session_options)
-        print(json.dumps({k:v for k,v in result.items() if k not in ('rows','events')},indent=2))
+        if not console_output_failed(result):
+            print(json.dumps({k:v for k,v in result.items() if k not in ('rows','events')},indent=2))
         if args.report:
             args.report.parent.mkdir(parents=True,exist_ok=True)
             args.report.write_text(json.dumps(result,indent=2)+'\n')

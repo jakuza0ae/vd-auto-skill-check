@@ -1,6 +1,7 @@
 from vd.calibration import FreezeObserver, LeadEstimator
 from vd.motion import Motion
 from vd.vision import Arc, Measurement, Needle
+import pytest
 
 
 def test_freeze_can_be_confirmed_before_the_ring_disappears():
@@ -39,6 +40,65 @@ def test_needle_loss_before_a_stable_suffix_stays_unconfirmed():
 
     assert landing.label == 'UNCONFIRMED'
     assert not landing.eligible
+
+
+@pytest.mark.parametrize('shifted',[False,True])
+def test_long_gap_only_revokes_a_plateau_if_the_same_ring_continues(shifted):
+    great=Arc(96,10)
+    observer=FreezeObserver(motion=Motion(1,99,300,.2,3,1,9),press_at=1,
+                            frame_at=1,great=great)
+
+    def feed(at,angle,target):
+        observer.feed(Measurement(at,(160,120),.98,target,None,
+                                  (Needle(angle,100,1,50,3),),'OK'))
+
+    feed(1.02,101,great)
+    feed(1.04,101.1,great)
+    feed(1.10,240,Arc(236,10) if shifted else great)
+    landing=observer.finish('GEOMETRY_CHANGED' if shifted else 'RING_ENDED')
+
+    assert not landing.eligible
+    if shifted:
+        assert landing.label=='CV_GREAT'
+        assert landing.angle==pytest.approx(101.05)
+        assert landing.reason=='END_GEOMETRY_CHANGED'
+    else:
+        assert landing.label=='UNCONFIRMED'
+
+
+@pytest.mark.parametrize('tracked_white',[False,True])
+@pytest.mark.parametrize(('fade_angles','later_angle','expected'),[
+    ((82.32,331.05),None,'CV_GREAT'),
+    ((83.81,331.05),None,'UNCONFIRMED'),
+    ((82.32,331.05),89.0,'UNCONFIRMED'),
+])
+def test_fading_geometry_retains_only_the_same_stable_needle(fade_angles,later_angle,expected,tracked_white):
+    great=Arc(77.10,10.75)
+    good=Arc(88.88,42.69)
+    observer=FreezeObserver(motion=Motion(1,73,540,.2,3,1,14),press_at=1,
+                            frame_at=1,great=great,good=good)
+
+    def feed(at, angles, white=great, source='MEASURED'):
+        observer.feed(Measurement(at,(158,120.5),.975,white,good,
+            tuple(Needle(angle,100,1,45,3) for angle in angles),'OK',source))
+
+    feed(1.002,(82.25,))
+    feed(1.020,(82.35,))
+    feed(1.039,(82.30,))
+    if tracked_white:
+        feed(1.056,fade_angles,great,'TRACKED_NEEDLE_OCCLUSION')
+    else:
+        feed(1.056,fade_angles,None)
+    if later_angle is not None:
+        feed(1.073,(later_angle,))
+    observer.feed(Measurement(1.09,None,0,None,None,(),'NO_PROMPT'))
+
+    landing=observer.finish('RING_ENDED')
+    assert landing.label==expected
+    assert not landing.eligible
+    if expected=='CV_GREAT':
+        assert landing.angle==pytest.approx(82.30)
+        assert landing.reason=='AMBIGUOUS_NEEDLE'
 
 
 def test_lead_estimator_uses_dispatch_delay_without_visual_landing():
@@ -106,3 +166,27 @@ def test_lead_estimator_uncertainty_covers_recent_scheduler_tail():
     assert estimator.reason == 'FRESH_DISPATCH_GROUP'
     max_observed_error = max(abs(lag - estimator.lead) for lag in lags)
     assert estimator.uncertainty >= max_observed_error
+
+
+def test_vulkan_lead_keeps_an_isolated_stall_in_uncertainty():
+    estimator = LeadEstimator(0.0, 0.0, center_on_typical=True)
+    for at, lag in enumerate((.008, .0002, .0003), 1):
+        estimator.observe_dispatch(at=at, dispatch_lag=lag, physical=True)
+
+    assert abs(estimator.lead - .0003) < 1e-9
+    assert estimator.uncertainty >= .008 - estimator.lead
+
+
+def test_expiration_recomputes_from_fresh_samples_and_then_clears_lead():
+    estimator = LeadEstimator(0.0, 0.0, center_on_typical=True)
+    for at, lag in ((1, .008), (3, .0002), (4, .0004)):
+        estimator.observe_dispatch(at=at, dispatch_lag=lag, physical=True)
+
+    assert not estimator.expire(121)
+    assert estimator.expire(122)
+    assert abs(estimator.lead - .0003) < 1e-9
+    assert estimator.uncertainty == .003
+    assert estimator.expire(123.5)
+    assert estimator.lead == estimator.uncertainty == 0.0
+    assert estimator.reason == 'DISPATCH_EXPIRED'
+    assert not estimator.expire(124)

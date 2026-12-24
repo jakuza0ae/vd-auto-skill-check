@@ -9,6 +9,7 @@ import math
 import statistics
 
 from vd.motion import delta
+from vd.vision import same_arc
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,12 @@ class FreezeObserver:
         elif math.dist(self.center,measurement.center)>3:
             self.closed=True
             return
+        # A different target marks the end of the observed ring, as with a
+        # prompt loss. Its timestamp does not open a gap in the old plateau.
+        if (t>=self.press_at and measurement.great is not None
+                and not same_arc(measurement.great,self.great)):
+            self.closed=True
+            return
         gap=t-self.last_time
         self.last_time=t
         if gap>.055:
@@ -78,11 +85,6 @@ class FreezeObserver:
             return
         self.intervals.append(gap)
         self.intervals=self.intervals[-32:]
-        if measurement.great is not None and (
-                abs(delta(measurement.great.center,self.great.center))>3
-                or abs(measurement.great.width-self.great.width)>3):
-            self.closed=True
-            return
         if not measurement.candidates:
             if measurement.great is not None and not self._has_stable_suffix():
                 self.tainted='NEEDLE_LOST'
@@ -90,6 +92,16 @@ class FreezeObserver:
             return
         if len(measurement.candidates)!=1:
             self.tainted='AMBIGUOUS_NEEDLE'
+            occluded_white=(measurement.great is None
+                            or measurement.great_source=='TRACKED_NEEDLE_OCCLUSION')
+            if (self._has_stable_suffix() and occluded_white
+                    and self.good is not None and measurement.good is not None
+                    and same_arc(self.good,measurement.good)):
+                offsets=[delta(needle.angle,self.plateau_origin) for needle in measurement.candidates]
+                matching=sum(max(self.offset_high,offset)-min(self.offset_low,offset)<=1.5
+                             for offset in offsets)
+                if matching==1:
+                    return
             self._clear_plateau()
             return
         angle=measurement.candidates[0].angle
@@ -138,7 +150,11 @@ class FreezeObserver:
 
 class LeadEstimator:
     """Learn scheduler/output delay only; visual freeze never calibrates lead."""
-    def __init__(self, lead, uncertainty):
+    SAMPLE_AGE = 120.0
+
+    def __init__(self, lead, uncertainty, *, center_on_typical=False):
+        self._initial=(lead,uncertainty)
+        self._center_on_typical=center_on_typical
         self.lead=lead
         self.uncertainty=uncertainty
         self.samples=[]
@@ -155,14 +171,30 @@ class LeadEstimator:
                 or not 0<=dispatch_lag<=.250):
             self.reason='INVALID_DISPATCH'
             return False
-        if self.samples and (at<=self.samples[-1][0] or at-self.samples[-1][0]>120):
+        clock_reset=bool(self.samples and at<=self.samples[-1][0])
+        if clock_reset:
             self.samples=[]
-        self.samples=[s for s in self.samples if at-s[0]<=120]
+            self.lead,self.uncertainty=self._initial
+        expired=self.expire(at)
         self.samples.append((at,dispatch_lag))
         self.samples=self.samples[-4:]
         if len(self.samples)<2:
             self.reason='COLLECTING'
+            return expired or clock_reset
+        return self._estimate() or expired
+
+    def expire(self, at):
+        if not self.samples or at-self.samples[0][0]<=self.SAMPLE_AGE:
             return False
+        self.samples=[s for s in self.samples if at-s[0]<=self.SAMPLE_AGE]
+        self.lead,self.uncertainty=self._initial
+        if len(self.samples)<2:
+            self.reason='DISPATCH_EXPIRED'
+        else:
+            self._estimate()
+        return True
+
+    def _estimate(self):
         values=[s[1] for s in self.samples]
         low=min(values)
         high=max(values)
@@ -170,17 +202,12 @@ class LeadEstimator:
             self.reason='INCONSISTENT_DISPATCH'
             return False
 
-        # Dispatch latency on a normal desktop is not Gaussian. Most keydowns
-        # are cheap, but scheduler/uinput stalls occasionally create a long
-        # positive tail. Median/MAD alone therefore understates the exact error
-        # that matters for a narrow GREAT window. Use the Chebyshev center of
-        # the recent accepted interval: it minimizes the worst observed timing
-        # error, while the half-range explicitly carries that tail into planner
-        # uncertainty for the next checks.
-        center=(low+high)/2
+        # Vulkan uinput samples show a cheap normal path and isolated stalls.
+        # Center the usual press while keeping the observed tail in uncertainty.
         median=statistics.median(values)
+        center=median if self._center_on_typical else (low+high)/2
         scatter=1.4826*statistics.median(abs(v-median) for v in values)
-        envelope=(high-low)/2
+        envelope=max(center-low,high-center)
         self.lead=center
         self.uncertainty=max(.003,scatter,envelope)
         self.reason='FRESH_DISPATCH_GROUP'

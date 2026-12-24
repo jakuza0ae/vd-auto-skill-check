@@ -30,9 +30,11 @@ if command -v glslc >/dev/null 2>&1; then
   cmp -s "$build_dir/bright_spv.h" "$script_dir/bright_spv.h" || cp "$build_dir/bright_spv.h" "$script_dir/bright_spv.h"
 fi
 
+source_sha256="$(cat "$src" "$script_dir/vd_capture_layer.h" "$script_dir/bright_spv.h" "$script_dir/build_layer.sh" | sha256sum | cut -d' ' -f1)"
 echo "[BUILD] Compiling Vulkan Implicit Layer..."
 g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fPIC -shared \
     -fvisibility=hidden -pthread \
+    -DVD_LAYER_SOURCE_SHA256=\"$source_sha256\" \
     -Wl,-Bsymbolic \
     -Wl,-soname,libVkLayer_VD_capture.so \
     -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \

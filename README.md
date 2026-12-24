@@ -12,28 +12,30 @@ setting inferred from recent CV telemetry, not a confirmed game constant.
 
 It always targets the white GREAT arc on every confirmed check, including
 successive checks on a continuous Frenzy ring. GOOD is only a possible observed
-result, never an aiming target. If the GREAT deadline is already missed, tracking
-fails through the intended press time, or the ring begins to disappear, it makes
-one immediate LAST_CHANCE attempt instead of waiting for GOOD or withholding
-Space. Without usable movement from startup it allows 300 ms for acquisition
-before that attempt.
+result, never an aiming target. If the GREAT deadline is already missed or
+tracking fails through the intended press time, it can make one immediate
+LAST_CHANCE attempt. Without usable movement from startup it allows 300 ms
+for acquisition. Losing the confirmed prompt or ring geometry disarms its
+pending press. After a capture gap the solver waits for a fresh motion fit.
 
 A frame gap or phase jump still discards the invalid speed fit. Ordinary duplicate
 frames are tolerated using recent capture and motion cadences. A newer native
-frame from the same source does not cancel a pending timer. A due timer is checked
-before running CV on the next frame. LMB release, stale capture and a changed
-source still block input. Each confirmed generation permits one press. LAST_CHANCE marks an uncertain or
+frame from the same source does not cancel a pending timer. Vulkan also
+requires fresh motion if the last consumed frame ages beyond the capture
+cadence limit. LMB release,
+stale capture and a changed source still block input. Each confirmed
+generation permits one press. LAST_CHANCE marks an uncertain or
 late attempt at GREAT; its actual outcome can be GREAT, GOOD or MISS.
 
 ## Start on Windows
 
 Paste this one command into **PowerShell** on Windows 10 or 11 x64. It installs
-beta 7 to your user folder, checks the package and starts the solver in the
+beta 8 to your user folder, checks the package and starts the solver in the
 same console. The portable package includes Python, OpenCV and the DXGI
-worker. [Windows release](https://github.com/jakuza0ae/vd-auto-skill-check/releases/tag/v0.1.0-beta.7)
+worker. [Windows release](https://github.com/jakuza0ae/vd-auto-skill-check/releases/tag/v0.1.0-beta.8)
 
 ```powershell
-& { $ErrorActionPreference='Stop'; $tag='v0.1.0-beta.7'; $script=Join-Path $env:TEMP ("vd-"+[guid]::NewGuid()+".ps1"); try { Invoke-WebRequest -UseBasicParsing "https://github.com/jakuza0ae/vd-auto-skill-check/releases/download/$tag/install-windows.ps1" -OutFile $script; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Tag $tag; if ($LASTEXITCODE -ne 0) { throw "VD launcher exited with code $LASTEXITCODE." } } finally { Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue } }
+& { $ErrorActionPreference='Stop'; $tag='v0.1.0-beta.8'; $script=Join-Path $env:TEMP ("vd-"+[guid]::NewGuid()+".ps1"); try { Invoke-WebRequest -UseBasicParsing "https://github.com/jakuza0ae/vd-auto-skill-check/releases/download/$tag/install-windows.ps1" -OutFile $script; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Tag $tag; if ($LASTEXITCODE -ne 0) { throw "VD launcher exited with code $LASTEXITCODE." } } finally { Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue } }
 ```
 
 Switch to fullscreen Roblox on the primary display and hold LMB to activate
@@ -122,10 +124,10 @@ tolerance scales with observed frame cadence, while real jumps still reset the
 fit. Performance output includes separate active-check CV, processing and source
 age summaries so idle frames cannot hide the cost of fast checks.
 
-Before an imminent timer, the Linux runtime reserves the recent CV p95 plus
-1 ms, bounded to 4–12 ms. On Windows, a detector call can run independently
-while the runtime waits for a scheduled press. Source and mouse validation
-still apply. Freeze diagnostics stop at prompt disappearance;
+With Portal capture, the runtime reserves the recent CV p95 plus 1 ms before
+an imminent timer, bounded to 4–12 ms. Vulkan and Windows can run a detector
+call independently while the runtime waits for a predicted press. Source and
+mouse validation still apply. Freeze diagnostics stop at prompt disappearance;
 red scenery cannot overwrite a same-ring landing. An atomic incomplete manifest
 is saved at session start, so a forced exit retains configuration and provenance.
 
@@ -134,18 +136,65 @@ For focused Codex navigation see `AGENTS.md`, `docs/PROJECT_MAP.md` and
 `python3 tools/generate_script_index.py`; `--check` verifies freshness.
 
 Vulkan capture uses SHM contract v3, three staging slots and a publication
-thread. Busy slots skip capture without waiting for the GPU in the present
-thread. A consumer renews its lease every 250 ms; capture stops after two seconds
+thread. The worker releases completed slots and publishes the freshest frame.
+Busy slots skip capture without waiting for the GPU in the present thread.
+A consumer renews its lease every 250 ms; capture stops after two seconds
 without a consumer. After updating the native layer, manually close Sober and
 start `./start-vulkan-sober.sh`, then `./start-vulkan-solver.sh`. The updater does
 not restart the game. Older recordings remain readable.
 
-`./start-vulkan-sober.sh` also arms a display-only brightness pass in the same
-layer (`VD_BRIGHT=0` disables it). It turns on only while the Sober log shows a
-Violence District join and runs after the capture copy, so the solver still sees
-original pixels. Tune it live in
+### Quadra/Rosemary Vulkan profile
+
+Quadra can launch the same capture layer through Rosemary when its renderer is
+set to **Metal (via Vulkan)**. Build and install the layer in Quadra's data
+directory, then set Quadra's Player launch wrapper to the wrapper printed by the
+installer.
+
+```bash
+./native/vulkan_layer/install_quadra_layer.sh
+```
+
+The installer prints a wrapper path inside Quadra's own data directory. Use
+that exact path in Quadra's Player launch-wrapper setting. Keeping the wrapper
+there also makes it available when Quadra runs as a Flatpak.
+
+The wrapper exports `VD_LAYER_DIR`, enables capture, points brightness detection
+at Quadra's `logs/roblox.log`, and adds the Quadra Vulkan manifest directory to
+`VK_IMPLICIT_LAYER_PATH`. Start Quadra with Metal (via Vulkan), enter the game,
+then run the solver from this checkout.
+
+```bash
+./start-vulkan-quadra-solver.sh
+```
+
+The Quadra profile keeps the Sober profile unchanged. It uses
+`$XDG_DATA_HOME/quadra/vulkan` by default and can be relocated with
+`VD_QUADRA_DATA_DIR` or `VD_QUADRA_VULKAN_DIR`. The native layer can also be
+pointed at another log with `VD_BRIGHT_LOG`. The installer and wrapper arrange
+manifest visibility for native, AppImage and Flatpak data directories. Flatpak
+runtime compatibility remains unverified on this machine.
+
+If the game's HUD is enlarged, supply its measured physical scale with
+`./start-vulkan-quadra-solver.sh --observe --ui-scale 1.25 --seconds 20` for
+Quadra, or use the Sober solver launcher for a Sober session. Observe mode
+records detector results without sending input. A nondefault scale uses the
+full 256×256 pixels already exported by the Vulkan layer. The solver still
+requires the entire ring to fit. The default scale uses the original
+320×240 solver frame.
+
+`./start-vulkan-sober.sh` arms a display-only brightness pass in the same layer
+(`VD_BRIGHT=0` disables it). The Quadra wrapper keeps this pass off by default
+because a full-frame post-process competes with the solver for GPU time. Set
+`VD_BRIGHT=1` in the wrapper when you explicitly want it. It turns on only while the
+configured Roblox log shows a Violence District join and runs after the capture
+copy, so the solver still sees original pixels. Tune it live in
 `~/.var/app/org.vinegarhq.Sober/data/vulkan/vd_bright.conf`
-(`mode`, `strength`, `lift`, `detail`, `universes`).
+(`mode`, `strength`, `lift`, `detail`, `universes`). For Quadra, the live
+config is `$VD_LAYER_DIR/vd_bright.conf`.
+
+The default tone is moderate. Set `mode = on` to keep the effect enabled for
+every game, or raise the live values up to `strength = 6`, `lift = 0.3`, and
+`detail = 3`.
 
 ## Compare capture profiles
 
@@ -216,6 +265,9 @@ region capture).
 
 Frame recording is off by default to avoid the frame copies and FFmpeg encoder
 during play. Decision events and performance statistics are still recorded.
+During recorded Linux sessions, a slow console can delay or omit mirrored
+event lines. The recording writer is independent. The manifest's
+`performance.console_events` reports the state of the console output.
 Use `--video` when you need a video for replay or inspection, for example:
 
 ```bash
@@ -223,8 +275,11 @@ Use `--video` when you need a video for replay or inspection, for example:
 ./start-solver.sh --variant baseline --video
 ```
 
-`--no-video` is accepted as an explicit way to disable frame recording. Without
-`--video`, sessions cannot be replayed or inspected frame by frame.
+`--no-video` explicitly disables image recording. Decision and timing records
+remain available for inspecting each recorded active frame. Pixel replay
+requires `--video`. If the encoder fails after startup, the solver continues
+recording decisions and timing in JSONL. `video_error` in the manifest explains
+why the session cannot be replayed from video.
 
 ## Browser test bench
 
@@ -248,7 +303,10 @@ node --test simulator/*.test.cjs
 ```
 
 Replay reprocesses recorded video and timestamps, but virtual presses change
-what would happen next, so later video is counterfactual. A CV landing label
+what would happen next, so later video is counterfactual. Pending replay timers
+check recorded frame freshness, source changes and sampled mouse state. Replay
+still uses idealized wakeups and cannot reproduce a live capture lock or OS
+input delivery. A CV landing label
 only describes where the visible needle appeared to stop; it is not a
 confirmed game result. The coverage audit separates predicted attempts from
 `BLIND_NO_NEEDLE` and `BLIND_NO_MOTION` attempts. Performance output includes
@@ -265,13 +323,59 @@ when using Vulkan capture, including sessions without video. The first native
 snapshot is used as a baseline; historical counters before recording are excluded.
 Percentiles use 1 ms buckets (the last bucket is 255 ms or longer). These measure
 intervals between the game's Present calls, not GPU execution or display latency.
+`vulkan_native_roi_delivery` also counts presents and published pixel regions
+between native snapshots that share a producer and show an attached consumer.
+This measures native publication. Python processing and check results have
+separate counters.
+`vulkan_solver_status` shows the latest periodic runtime snapshot, including
+processed frames, held-button frames, detector reasons and input counts. It
+is available in the JSONL log while the solver is still running.
 
 Read one session or compare two sessions:
 
 ```bash
 .venv/bin/python tools/compare_solver_sessions.py recordings/AFTER
 .venv/bin/python tools/compare_solver_sessions.py recordings/BEFORE recordings/AFTER
+.venv/bin/python tools/compare_solver_sessions.py recordings/AFTER --check-generation 21
 ```
+
+Repeat `--check-generation` to inspect several checks. The detail lists events
+and the saved measurements within 100 ms of its named timeline anchor. It uses
+keydown when available. Without keydown, it can show the rejection, claim, or
+the frames around loss of tracking. Missed-ring diagnostics preserve the plan
+and motion before the last loss of visibility in the check. The report keeps
+source time, decision time and time spent in CV available where recorded.
+Neighboring generations are labeled so a Frenzy target change is visible.
+When consecutive frames of the same source and check show the needle crossing
+the center before input is requested, the report estimates the visual crossing
+and compares it with the motion forecast. It also lists the two frames that
+bracket the estimate. This uses visual telemetry only.
+
+`continued_motion_after_key` reports a crossing after the recorded keydown
+followed by two advancing measurements beyond the white arc. The evidence
+requires consecutive frames of the same source, check and button hold.
+It identifies visible motion after output and leaves the game grade unknown.
+
+Compare forecast quality on the same completed telemetry recordings across
+solver revisions. This uses cached measurements and works without video:
+
+```bash
+.venv/bin/python tools/benchmark_solver_replay.py recordings/SESSION_A recordings/SESSION_B
+```
+
+The benchmark holds out a later single-needle observation 22–42 ms after
+each fitted sample, with both observations available before historical
+input. It measures visual angle error in degrees and reports early acquisition
+and established fits separately. It starts each check with fresh tracking,
+so live Frenzy can have more motion history. The virtual timer uses the
+session's configured response. Checks whose
+virtual timer has no claim before historical input are censored. Game
+grades require separate evidence.
+
+`missed_ring_virtual_claims` covers completed rings with no solver claim or
+keydown in the log. This pass stops at the last observed held frame before the
+end or an input interruption. `missed_ring_candidates` lists the checks where
+the current timer would have attempted the same target.
 
 The Windows report includes the DXGI stages in clock order, the time before
 and inside SendInput, and predicted center offsets. The report separates

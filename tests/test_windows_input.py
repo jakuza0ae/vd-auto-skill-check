@@ -1,4 +1,5 @@
 import ctypes
+from functools import partial
 import os
 from pathlib import PureWindowsPath
 import threading
@@ -41,9 +42,9 @@ class FakeWin32:
 
 
 class FakeTimer:
-    def __init__(self, interval, release):
+    def __init__(self, interval, release, args=()):
         self.interval = interval
-        self.release = release
+        self.release = partial(release, *args)
         self.cancelled = False
         self.started = False
 
@@ -172,6 +173,47 @@ def test_space_overlap_disarms_without_releasing_the_current_pulse(input_devices
     assert api.writes == [True]
     timer.release()
     assert api.writes == [True, False]
+
+
+@pytest.mark.parametrize('blocked_by', [None, 'deadline', 'focus', 'space'])
+def test_overdue_release_runs_before_next_windows_keydown(input_devices, monkeypatch, blocked_by):
+    api, _, _, output = input_devices
+    clock = SimpleNamespace(now=1.)
+    monkeypatch.setattr(windows_input, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    output.pulse_before(1.001)
+    old_timer = output._release_timer
+    clock.now = 1.081
+    write = api.set_space
+
+    def release_then_check(down):
+        write(down)
+        if not down:
+            clock.now += .003
+            if blocked_by == 'focus':
+                api.target = None
+            elif blocked_by == 'space':
+                api.space = True
+
+    monkeypatch.setattr(api, 'set_space', release_then_check)
+    if blocked_by:
+        error = InputDeadlineMissed if blocked_by == 'deadline' else InputDisarmed
+        with pytest.raises(error):
+            output.pulse_before(1.083 if blocked_by == 'deadline' else 1.090)
+        assert api.writes == [True, False]
+        assert output._release_timer is None
+        assert not output._pressed
+    else:
+        result = output.pulse_before(1.090)
+        assert result.requested_at == pytest.approx(1.084)
+        assert api.writes == [True, False, True]
+        assert output._release_timer is not old_timer
+    assert old_timer.cancelled
+    expected = list(api.writes)
+    old_timer.release()
+    assert api.writes == expected
+    if not blocked_by:
+        output._release_timer.release()
+        assert api.writes == [True, False, True, False]
 
 
 def test_cleanup_retries_failed_release(input_devices):

@@ -62,30 +62,36 @@ def same_arc(a, b):
 def retained_target(m, *, great, good, center):
     """Retain an observed arc only when a thin needle occludes its boundary.
 
-    This is explicitly tracked geometry, not a new per-image measurement.
-    Missing white also requires the unchanged black arc as independent evidence.
+    This is tracked geometry. When red scenery adds other needle candidates,
+    both the unchanged dark arc and a unique candidate at the clipped white
+    boundary are required. Keep all candidates for motion tracking.
     """
     if (great is None or center is None or m.center is None or m.prompt_score<.80
-            or math.dist(center,m.center)>3 or len(m.candidates)!=1):
+            or math.dist(center,m.center)>3 or not m.candidates):
         return m
-    needle=m.candidates[0]
-    if not great.contains(needle.angle):
+    if m.great is not None and same_arc(great,m.great):
+        return m
+    ambiguous=len(m.candidates)>1
+    if ((m.great is None or ambiguous)
+            and (good is None or m.good is None or not same_arc(good,m.good))):
         return m
     if m.great is None:
-        if good is None or m.good is None or not same_arc(good,m.good):
+        if ambiguous or not great.contains(m.candidates[0].angle):
             return m
     else:
-        if same_arc(great,m.great):
-            return m
         offset=(m.great.start-great.start+180)%360-180
         end=offset+m.great.width
         if not (-1.5<=offset and end<=great.width+1.5 and m.great.width<great.width):
             return m
         start_visible=abs(offset)<=1.5
         end_visible=abs(end-great.width)<=1.5
+        if not (start_visible or end_visible):
+            return m
         boundary=(m.great.start+m.great.width) if start_visible else m.great.start
-        near_needle=abs((boundary-needle.angle+180)%360-180)<=needle.angular_width/2+2.5
-        if not (start_visible or end_visible) or not near_needle:
+        matches=sum(great.contains(needle.angle)
+                    and abs((boundary-needle.angle+180)%360-180)<=needle.angular_width/2+2.5
+                    for needle in m.candidates)
+        if matches!=1:
             return m
     return replace(m,great=great,great_source='TRACKED_NEEDLE_OCCLUSION',reason='OK')
 
@@ -95,23 +101,25 @@ def arcs_from_score(score, minimum, maximum):
     score = np.asarray(score, dtype=float)
     n = len(score)
     mask = score > 0
-    starts = np.flatnonzero(mask & ~np.roll(mask, 1))
-    result = []
-    for start in starts:
-        length = 1
-        while length < n and mask[(start + length) % n]:
-            length += 1
-        end = (start + length - 1) % n
-        before = score[(start - 1) % n]
-        first = score[start]
-        last = score[end]
-        after = score[(end + 1) % n]
-        a = start - 1 + (-before / (first - before))
-        b = start + length - 1 + last / (last - after)
-        width = (b - a) * 360 / n
-        if minimum <= width <= maximum:
-            result.append(Arc(float(a * 360 / n % 360), float(width)))
-    return result
+    previous = np.concatenate((mask[-1:], mask[:-1]))
+    changes = np.flatnonzero(mask != previous)
+    rising = mask[changes]
+    starts = changes[rising]
+    stops = changes[~rising]
+    if not len(starts):
+        return []
+    # A run through zero ends at the first falling edge in the array.
+    if stops[0] < starts[0]:
+        stops = np.roll(stops, -1)
+    ends = (stops - 1) % n
+    before, first = score[(starts - 1) % n], score[starts]
+    last, after = score[ends], score[stops]
+    leading = starts - 1 - before / (first - before)
+    trailing = starts + (ends - starts) % n + last / (last - after)
+    widths = (trailing - leading) * 360 / n
+    valid = (minimum <= widths) & (widths <= maximum)
+    return [Arc(float(start * 360 / n % 360), float(width))
+            for start, width in zip(leading[valid], widths[valid])]
 
 
 def _half_size(image):
@@ -137,7 +145,7 @@ class _PromptFrame:
 
 class Detector:
     def __init__(self, template=None, ring_radius=66.0, *, roi_offset=(0, 0),
-                 ui_scale=1.0, acquisition_center=None):
+                 ui_scale=1.0, acquisition_center=None, require_prompt=False):
         assets = Path(__file__).resolve().parents[1] / 'assets'
         # Both prompt canvases are aligned to the ring center. The update's
         # jagged key outline coexists with the legacy Space icon in replays.
@@ -146,6 +154,7 @@ class Detector:
         self.ui_scale = float(ui_scale)
         if not math.isfinite(self.ui_scale) or self.ui_scale <= 0:
             raise ValueError('UI scale must be finite and positive')
+        self.require_prompt = require_prompt
         templates = []
         for path in paths:
             prompt = read_image(path, cv2.IMREAD_GRAYSCALE)
@@ -168,25 +177,27 @@ class Detector:
                                      else ((160-offset_x,162.5-offset_y),
                                            (170-offset_x,82.5-offset_y)))
         self.angles = np.arange(720, dtype=np.float32) * (math.pi / 360)
-        self._cos=np.cos(self.angles)[:,None]
-        self._sin=np.sin(self.angles)[:,None]
-        self._ring_radii=np.linspace(self.ring_radius-3*self.ui_scale,
-                                     self.ring_radius+3*self.ui_scale,9,dtype=np.float32)
-        self._needle_radii=np.linspace(24*self.ui_scale,61*self.ui_scale,32,dtype=np.float32)
-        self._sample_maps={}
+        cosines, sines = np.cos(self.angles), np.sin(self.angles)
+        ring_radii = np.linspace(self.ring_radius - 3*self.ui_scale,
+                                 self.ring_radius + 3*self.ui_scale, 9, dtype=np.float32)
+        needle_radii = np.linspace(24*self.ui_scale, 61*self.ui_scale, 32, dtype=np.float32)
+        # Sum across the nine ring radii in contiguous angular rows.
+        self._ring_offsets = (ring_radii[:, None] * cosines, ring_radii[:, None] * sines)
+        self._needle_offsets = (cosines[:, None] * needle_radii, sines[:, None] * needle_radii)
+        self._sample_maps = {}
 
-    def _sample(self, frame, center, radii):
-        r = np.asarray(radii, np.float32)[None, :]
-        key=(tuple(center),r.shape,r.tobytes())
-        maps=self._sample_maps.get(key)
+    def _sample(self, frame, center, offsets):
+        dx, dy = offsets
+        key = (tuple(center), dx.shape)
+        maps = self._sample_maps.get(key)
         if maps is None:
-            maps=(center[0]+self._cos*r,center[1]+self._sin*r)
-            if len(self._sample_maps)>=8:
+            maps = (center[0] + dx, center[1] + dy)
+            if len(self._sample_maps) >= 8:
                 self._sample_maps.clear()
-            self._sample_maps[key]=maps
-        x,y=maps
+            self._sample_maps[key] = maps
+        x, y = maps
         return cv2.remap(frame, x, y, cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT).astype(np.float32)
+                         borderMode=cv2.BORDER_CONSTANT)
 
     def _search_full(self, gray, small, template, small_template):
         height,width=gray.shape
@@ -249,6 +260,9 @@ class Detector:
                     prompt_center=(local[0]+tw/2,local[1]+th/2)
                 if score>=.90:
                     break
+        if self.require_prompt and score < .80:
+            # The engine rejects this frame; a previous center is only a hint.
+            return Measurement(timestamp, center_hint, float(score), None, None, (), 'NO_PROMPT')
         center = prompt_center if score >= .80 else center_hint
         if center is None:
             return Measurement(timestamp, None, float(score), None, None, (), 'NO_PROMPT')
@@ -256,8 +270,8 @@ class Detector:
         radius = self.ring_radius + 4*self.ui_scale
         if not (radius <= cx < w-radius and radius <= cy < h-radius):
             return Measurement(timestamp, center, float(score), None, None, (), 'RING_OUTSIDE_ROI')
-        ring = self._sample(frame,center,self._ring_radii)
-        levels = ring.mean(axis=1)
+        ring = self._sample(frame,center,self._ring_offsets)
+        levels = ring.mean(axis=0, dtype=np.float32)
         intensity = levels.mean(axis=1)
         background = float(np.median(intensity))
         white_threshold = min(185, max(160, background+40))
@@ -274,21 +288,22 @@ class Detector:
             good=blacks[0]
         # A local angular ridge must persist along the radial segment. Broad
         # colored clothes/background can be red but do not form that ridge.
-        samples = self._sample(frame,center,self._needle_radii)
-        red = np.maximum(samples[:, :, 0], samples[:, :, 1])
-        np.subtract(samples[:, :, 2], red, out=red)
-        np.maximum(red, 0, out=red)
+        samples = self._sample(frame,center,self._needle_offsets)
+        blue, green, red = cv2.split(samples)
+        # Unsigned saturated subtraction gives the same positive contrasts.
+        cv2.subtract(red, cv2.max(blue, green), dst=red)
         # Compare angular neighbors with the same circular wrap as the profile.
         offset = 12
         contrast = np.empty_like(red)
         np.maximum(red[:-2*offset], red[2*offset:], out=contrast[offset:-offset])
         np.maximum(red[-offset:], red[offset:2*offset], out=contrast[:offset])
         np.maximum(red[-2*offset:-offset], red[:offset], out=contrast[-offset:])
-        np.subtract(red, contrast, out=contrast)
-        support = ((red>12)&(contrast>7)).mean(axis=1)
-        profile = np.maximum(contrast,0,out=contrast).mean(axis=1)
-        peaks = np.flatnonzero((profile>=np.roll(profile,1)) & (profile>np.roll(profile,-1)) &
-                              (profile>10) & (support>=.55))
+        cv2.subtract(red, contrast, dst=contrast)
+        support = np.count_nonzero((red > 12) & (contrast > 7), axis=1) / red.shape[1]
+        profile = cv2.reduce(contrast, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F).ravel()
+        peaks = np.flatnonzero((profile > 10) & (support >= .55))
+        peaks = peaks[(profile[peaks] >= profile[(peaks - 1) % len(profile)])
+                      & (profile[peaks] > profile[(peaks + 1) % len(profile)])]
         candidates=[]
         for k in sorted(peaks, key=lambda i:profile[i],reverse=True):
             if any(abs((k*.5-c.angle+180)%360-180)<5 for c in candidates):

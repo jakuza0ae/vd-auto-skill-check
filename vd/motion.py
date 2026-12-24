@@ -5,6 +5,7 @@ motion. Velocity uses a robust fit; phase follows the latest accepted measuremen
 """
 from collections import deque
 from dataclasses import dataclass
+from itertools import chain
 import math
 import statistics
 
@@ -31,6 +32,8 @@ class Motion:
 class MotionTracker:
     MAX_SPEED=1800.0
     SPEED_EPS=1e-4
+    EARLY_ANGLE_TOLERANCE=1.0
+    DEFAULT_CAPTURE_PERIOD=.020
 
     def __init__(self, window=.22, max_gap=.080):
         self.window=window
@@ -42,6 +45,7 @@ class MotionTracker:
         self.last_accepted_at=None
         self.last_observed_motion_at=None
         self.unwrap_floor=None
+        self.unwrap_floor_at=None
         self.estimate=None
         self.reason='EMPTY'
         self.capture_intervals=deque(maxlen=8)
@@ -58,19 +62,35 @@ class MotionTracker:
         self.last_unwrapped=None
         self.last_accepted_at=None
         self.unwrap_floor=None
+        self.unwrap_floor_at=None
         self.estimate=None
         self.reason='EMPTY'
 
     def reset_fit(self):
         """Discard velocity samples while retaining the observed revolution."""
         floor=self.last_unwrapped if self.last_unwrapped is not None else self.unwrap_floor
+        floor_at=self.last_accepted_at if self.last_unwrapped is not None else self.unwrap_floor_at
         motion_at=self.last_observed_motion_at
         self.reset()
         self.unwrap_floor=floor
+        self.unwrap_floor_at=floor_at
         self.last_observed_motion_at=motion_at
 
+    def _record_point(self, timestamp, phase):
+        # Every retained pair belongs to its earlier point. Window eviction
+        # and fit reset drop those slopes along with that point.
+        for at, angle, slopes in self.points:
+            gap=timestamp-at
+            if gap>=.025:
+                slopes.append((phase-angle)/gap)
+        self.points.append((timestamp,phase,[]))
+
+    def capture_stall_after(self):
+        period=statistics.median(self.capture_intervals) if self.capture_intervals else self.DEFAULT_CAPTURE_PERIOD
+        return min(self.max_gap,2*max(self.DEFAULT_CAPTURE_PERIOD,period))
+
     def stall_after(self):
-        capture=statistics.median(self.capture_intervals) if self.capture_intervals else .020
+        capture=statistics.median(self.capture_intervals) if self.capture_intervals else self.DEFAULT_CAPTURE_PERIOD
         if len(self.motion_intervals)<3 or self.estimate is None:
             return min(self.max_gap,2*capture)
         moving=statistics.median(self.motion_intervals)
@@ -129,8 +149,6 @@ class MotionTracker:
             return self.estimate
         if self.estimate is not None:
             innovation=abs(delta(angle,self.estimate.phase_at(timestamp)%360))
-            frame_period=(statistics.median(self.capture_intervals)
-                          if self.capture_intervals else 0)
             phase_tolerance=max(5.0,3*self.estimate.residual,
                                 self.estimate.speed*frame_period)
             if innovation>phase_tolerance:
@@ -144,7 +162,8 @@ class MotionTracker:
                     self.last_accepted_at=timestamp
                     self.last_observed_motion_at=timestamp
                     self.unwrap_floor=unwrapped
-                    self.points.append((timestamp,unwrapped))
+                    self.unwrap_floor_at=timestamp
+                    self._record_point(timestamp,unwrapped)
                 self.reason='PHASE_OUTLIER'
                 return None
         if self.last_angle is None:
@@ -158,9 +177,13 @@ class MotionTracker:
                 if abs(step)<.5:
                     self.reason='WAITING_FOR_MOVEMENT'
                     return None
-                # The same <=2° backward pixel noise is tolerated during
-                # reacquisition as during an established track.
-                unwrapped=self.unwrap_floor+(step if step>=-2 else step+360)
+                travel=step if step>=-2 else step+360
+                gap=(timestamp-self.unwrap_floor_at if self.unwrap_floor_at is not None
+                     else self.max_gap)
+                if travel>self.MAX_SPEED*gap+2:
+                    self.reason='ANGLE_DISCONTINUITY'
+                    return None
+                unwrapped=self.unwrap_floor+travel
                 if .5<step<=max_step:
                     self.last_observed_motion_at=timestamp
         else:
@@ -178,13 +201,16 @@ class MotionTracker:
         self.last_angle=angle
         self.last_unwrapped=unwrapped
         self.last_accepted_at=timestamp
-        self.points.append((timestamp,unwrapped))
+        self._record_point(timestamp,unwrapped)
         if len(self.points)<4 or self.points[-1][0]-self.points[0][0]<.04:
-            if (len(self.points)>=2 and self.points[-1][0]-self.points[0][0]>=.012
-                    and self.points[-1][1]-self.points[0][1]>=4):
-                span=self.points[-1][0]-self.points[0][0]
-                speed=(self.points[-1][1]-self.points[0][1])/span
-                if 20-self.SPEED_EPS<=speed<=self.MAX_SPEED+self.SPEED_EPS:
+            span=timestamp-self.points[0][0]
+            travel=unwrapped-self.points[0][1]
+            if span>=.012 and travel>=4:
+                speed=travel/span
+                # A short fit only sees its pixel-quantized endpoints. Limit
+                # their allowed travel error before clamping the speed.
+                if (speed>=20-self.SPEED_EPS
+                        and travel-self.MAX_SPEED*span<=self.EARLY_ANGLE_TOLERANCE):
                     speed=min(self.MAX_SPEED,max(20.0,speed))
                     self.estimate=Motion(timestamp,unwrapped,speed,1.5,
                                          max(80,.2*speed),timestamp,len(self.points))
@@ -193,9 +219,8 @@ class MotionTracker:
             self.estimate=None
             self.reason='MEASURING_MOTION'
             return None
-        points=list(self.points)
-        slopes=[(b[1]-a[1])/(b[0]-a[0]) for i,a in enumerate(points)
-                for b in points[i+1:] if b[0]-a[0]>=.025]
+        points=self.points
+        slopes=list(chain.from_iterable(slopes for _,_,slopes in points))
         if not slopes:
             return None
         speed=statistics.median(slopes)
@@ -214,13 +239,12 @@ class MotionTracker:
             self.last_frame=timestamp
             self.reason='INVALID_SPEED'
             return None
-        speed=min(self.MAX_SPEED,max(20.0,speed))
-        offsets=[a-speed*(t-timestamp) for t,a in points]
+        if not 20.0<=speed<=self.MAX_SPEED:
+            speed=min(self.MAX_SPEED,max(20.0,speed))
+            scatter=1.4826*statistics.median(abs(x-speed) for x in slopes)
+        offsets=[a-speed*(t-timestamp) for t,a,_ in points]
         phase=statistics.median(offsets)
         residual=statistics.median(abs(x-phase) for x in offsets)
-        scatter=1.4826*statistics.median(abs(x-speed) for x in slopes)
-        frame_period=(statistics.median(self.capture_intervals)
-                      if self.capture_intervals else 0)
         residual_limit=max(3.0,speed*frame_period/2)
         if residual>residual_limit or scatter>max(45,.20*speed):
             self.reset_fit()

@@ -71,7 +71,7 @@ class _Output:
 
 
 class _BlankDetector:
-    def __init__(self, *, roi_offset=(0, 0), ui_scale=1.0):
+    def __init__(self, *, roi_offset=(0, 0), ui_scale=1.0, require_prompt=False):
         self.roi_offset = roi_offset
         self.ui_scale = ui_scale
 
@@ -83,11 +83,14 @@ def test_runtime_learns_scheduler_late_dispatch_when_plan_deadline_was_clean(mon
     observed = []
 
     class SpyEstimator:
-        def __init__(self, lead, uncertainty):
+        def __init__(self, lead, uncertainty, *, center_on_typical=False):
             self.lead = lead
             self.uncertainty = uncertainty
             self.samples = []
             self.reason = 'INITIAL_MODEL'
+
+        def expire(self, at):
+            return False
 
         def observe_dispatch(self, **kwargs):
             observed.append(kwargs)
@@ -192,3 +195,45 @@ def test_response_baseline_is_never_replaced_by_dispatch_learning(monkeypatch,tm
     assert parts['estimated_dispatch_delay']==pytest.approx(.004)
     assert parts['dispatch_delay']==pytest.approx(.004 if learning else 0)
     assert parts['dispatch_uncertainty']==pytest.approx(.003 if learning else 0)
+
+
+def test_vulkan_discards_expired_dispatch_correction_before_next_attempt(monkeypatch, tmp_path):
+    from vd import runtime
+
+    now = 5.0
+    planner_leads = []
+
+    class StepCapture(_Capture):
+        def next(self, after=-1, timeout=1.0):
+            nonlocal now
+            sequence = after + 1
+            now += 121 if sequence == 3 else .01
+            self.latest = Frame(
+                sequence, np.zeros((240, 320, 3), dtype=np.uint8),
+                now, now, now, 'test_clock', False, None, 'test_caps',
+            )
+            return self.latest
+
+    def fake_dispatch(engine, capture, sequence, **_):
+        planner_leads.append(engine.planner.lead)
+        if sequence < 2:
+            engine.emit('KEYDOWN', now + .008, requested_at=now,
+                plan=dict(press_at=now, intended_press_at=now, timing_mode='PREDICTED'),
+                frame_at=now, prefire_motion=None)
+
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(
+        monotonic=lambda: now, perf_counter=time.perf_counter, process_time=time.process_time,
+    ))
+    monkeypatch.setattr(runtime, 'Detector', _BlankDetector)
+    monkeypatch.setattr(runtime, 'dispatch', fake_dispatch)
+    monkeypatch.setattr(vd_input, 'MouseMonitor', _HeldMouse)
+    monkeypatch.setattr(vd_input, 'SpaceOutput', _Output)
+
+    run_session(
+        seconds=121.04, synthetic=False, fps=60, directory=tmp_path,
+        lead_seconds=.004, lead_uncertainty=.020, physical=True, learn_lead=True,
+        recording=False, video_recording=False, capture_source='vulkan',
+        capture_factory=StepCapture,
+    )
+
+    assert planner_leads[:4] == pytest.approx([.004, .004, .012, .004])

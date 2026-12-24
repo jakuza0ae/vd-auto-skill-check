@@ -5,7 +5,7 @@ from pathlib import PureWindowsPath
 import threading
 import time
 
-from .input_state import InputDeadlineMissed, InputDisarmed, Keydown, MouseState
+from .input_state import InputDeadlineMissed, InputDisarmed, InputPulseBusy, Keydown, MouseState
 
 
 _VK_LBUTTON = 0x01
@@ -179,16 +179,23 @@ class WindowsSpaceOutput:
         self._closed = False
         self._pressed = False
         self._release_timer = None
+        self._release_at = None
         self.error = None
 
-    def _release(self):
-        with self._lock:
+    def _release_now(self):
+        if self._release_timer is not None:
+            self._release_timer.cancel()
             self._release_timer = None
-            if not self._pressed or self._closed:
+        self._release_at = None
+        self._api.set_space(False)
+        self._pressed = False
+
+    def _release(self, release_at):
+        with self._lock:
+            if not self._pressed or self._closed or self._release_at != release_at:
                 return
             try:
-                self._api.set_space(False)
-                self._pressed = False
+                self._release_now()
             except OSError as exc:
                 self.error = str(exc)
 
@@ -200,7 +207,9 @@ class WindowsSpaceOutput:
             if self._closed:
                 raise RuntimeError('Space output is closed')
             if self._pressed:
-                raise InputDisarmed('Previous Space pulse has not been released')
+                if self._release_at is None or time.monotonic() < self._release_at:
+                    raise InputPulseBusy('Previous Space pulse has not been released')
+                self._release_now()
             self._mouse._check_keydown()
             requested = time.monotonic()
             if deadline is not None and requested > deadline:
@@ -212,7 +221,8 @@ class WindowsSpaceOutput:
                 self._pressed = False
                 raise
             completed = time.monotonic()
-            self._release_timer = threading.Timer(self._pulse_seconds, self._release)
+            self._release_at = completed + self._pulse_seconds
+            self._release_timer = threading.Timer(self._pulse_seconds, self._release, (self._release_at,))
             self._release_timer.daemon = True
             self._release_timer.start()
             return Keydown(requested, completed)
@@ -220,13 +230,9 @@ class WindowsSpaceOutput:
     def close(self):
         with self._lock:
             self._closed = True
-            if self._release_timer is not None:
-                self._release_timer.cancel()
-                self._release_timer = None
             if self._pressed:
                 try:
-                    self._api.set_space(False)
-                    self._pressed = False
+                    self._release_now()
                 except OSError as exc:
                     self.error = str(exc)
                     raise

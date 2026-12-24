@@ -5,7 +5,18 @@ app_id="org.vinegarhq.Sober"
 vulkan_dir="$HOME/.var/app/$app_id/data/vulkan"
 log_file="/tmp/sober-vd-vulkan.log"
 
-if flatpak ps --columns=application 2>/dev/null | grep -Fxq "$app_id"; then
+sober_is_running() {
+  while read -r application pid child_pid; do
+    [[ "$application" == "$app_id" ]] || continue
+    if ps -o stat= -p "${pid},${child_pid:-$pid}" 2>/dev/null | grep -Eq '^[[:space:]]*[^Z[:space:]]'; then
+      return 0
+    fi
+  done < <(flatpak ps --columns=application,pid,child-pid 2>/dev/null)
+  return 1
+}
+
+# Flatpak briefly lists the installer's verification sandbox as it shuts down.
+if sober_is_running && sleep .2 && sober_is_running; then
   printf '%s\n' 'Sober уже открыт. Не перезапускаю его.'
   printf '%s\n' 'Если он был запущен без Vulkan capture, закрой Sober вручную и снова запусти ./start-vulkan-sober.sh.'
   exit 0

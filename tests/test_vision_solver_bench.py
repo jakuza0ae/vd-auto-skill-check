@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from vd.vision import Arc, Detector, retained_target
+from vd.vision import Arc, Detector, arcs_from_score, retained_target
 from vd.engine import Engine
 
 
@@ -51,6 +51,14 @@ def bench_frame(center, needle_angle=210, great_start=40, scale=1.0,
            round(cy + 74*scale * math.sin(math.radians(needle_angle))))
     cv2.line(frame, origin, tip, (67, 61, 232), max(1, round(2*scale)), cv2.LINE_AA)
     return frame
+
+
+def test_circular_arc_runs_pair_wrapping_fall_with_last_rise():
+    score = np.array([2, 2, -2, -2, 2, 2, -2, -2, -2, 2])
+
+    assert arcs_from_score(score, 0, 360) == [Arc(126, 72), Arc(306, 108)]
+    assert arcs_from_score(score, 100, 110) == [Arc(306, 108)]
+    assert arcs_from_score(np.ones(10), 0, 360) == []
 
 
 def test_solver_detector_recognizes_synthetic_bench_at_both_observed_centers():
@@ -188,29 +196,45 @@ def test_synthetic_bench_frames_drive_detector_motion_and_one_planner_claim():
     assert claim['plan']['target_grade']=='GREAT'
 
 
-def test_continuous_frenzy_ring_gets_two_success_claims():
+@pytest.mark.parametrize('speed,fps', [(550, 60), (1800, 60), (1800, 30)])
+def test_continuous_frenzy_ring_gets_two_centered_claims(speed, fps):
     detector=Detector()
-    engine=Engine(lead_seconds=.06,lead_uncertainty=.015)
-    events=[]
-    target=40
-    for index in range(100):
-        at=index/60
-        angle=(270+550*at)%360
-        measured=detector.measure(bench_frame((160,162.5),angle,target),at,
+    response=.004
+    engine=Engine(lead_seconds=response,lead_uncertainty=.015)
+    targets=(400,550)
+    origin=1000.
+    target_index=0
+    impact_at=None
+    claims=[]
+    for index in range(fps):
+        at=origin+index/fps
+        if impact_at is not None and at>=impact_at:
+            assert abs(270+speed*(impact_at-origin)-targets[target_index]-5)<=5
+            impact_at=None
+            target_index+=1
+            if target_index==len(targets):
+                break
+        target=targets[target_index]
+        angle=(270+speed*(at-origin))%360
+        now=at+.006+(.001 if index%3==1 else 0)
+        measured=detector.measure(bench_frame((160,162.5),angle,target%360),at,
                                   center_hint=engine.center)
         measured=retained_target(measured,great=engine.target,good=engine.good,
                                  center=engine.center)
-        engine.observe(measured,now=at,held=True)
+        engine.observe(measured,now=now,held=True)
         plan=engine.planner.current
-        wake=(plan.press_at if plan is not None and at<=plan.press_at<at+1/60
-              else at)
+        next_delivery=origin+(index+1)/fps+.004+(.001 if (index+1)%3==1 else 0)
+        wake=(plan.press_at if plan is not None and now<=plan.press_at<next_delivery
+              else now)
         engine.poll(wake,held=True)
-        new=engine.take_events()
-        events.extend(new)
-        if target==40 and any(e['kind']=='PRESS_CLAIM' for e in new):
-            target=160
-    claims=[e for e in events if e['kind']=='PRESS_CLAIM']
-    assert len(claims)==2
+        for event in engine.take_events():
+            if event['kind']=='PRESS_CLAIM':
+                assert impact_at is None
+                claims.append(event)
+                impact_at=event['at']+response
+
+    assert impact_at is None
+    assert [e['chain'] for e in claims]==[1,2]
     assert all(e['plan']['target_grade']=='GREAT' for e in claims)
 
 

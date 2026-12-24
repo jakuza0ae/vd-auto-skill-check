@@ -69,20 +69,19 @@ def test_new_native_count_does_not_cancel_pending_timer(tmp_path):
         assert engine.planner.fired
 
 
-def test_first_missing_ring_frame_still_gets_one_attempt():
+def test_fully_missing_ring_ends_without_a_blind_attempt():
     engine=Engine(lead_seconds=0)
     engine.observe(observation(1,30),now=1)
     engine.observe(observation(1.02,36),now=1.02)
     engine.observe(observation(1.20,visible=False),now=1.20)
-    plan=engine.poll(1.20)
-    assert plan.timing_mode=='LAST_CHANCE'
+    assert engine.poll(1.20) is None
     assert engine.poll(1.21) is None
     engine.observe(observation(1.22,visible=False),now=1.22)
-    assert any(event['kind']=='END' and event['pressed'] for event in engine.take_events())
+    assert any(event['kind']=='END' and not event['pressed'] for event in engine.take_events())
 
 
 @pytest.mark.parametrize('during_cv',[False,True])
-def test_due_timer_runs_before_replanning_the_next_frame(monkeypatch,tmp_path,during_cv):
+def test_portal_timer_is_disarmed_if_ring_loss_is_observed_first(monkeypatch,tmp_path,during_cv):
     import numpy as np
     from vd import runtime,input as vd_input
     from vd.capture import Frame
@@ -107,7 +106,8 @@ def test_due_timer_runs_before_replanning_the_next_frame(monkeypatch,tmp_path,du
             self.center=(160,162.5)
             self.active=True
             self.planner.begin(self.target,70)
-            self.planner.update(Motion(now,97 if during_cv else 100,300,0,0,now,6),frame_at=now,now=now)
+            plan=self.planner.update(Motion(now,97 if during_cv else 100,300,0,0,now,6),frame_at=now,now=now)
+            self.attempt_at=plan.press_at
         def observe(self,*args,**kwargs):
             if not during_cv:
                 assert output.pulses==1
@@ -130,9 +130,9 @@ def test_due_timer_runs_before_replanning_the_next_frame(monkeypatch,tmp_path,du
                 assert output.pulses==0
                 clock.now+=.012
             else:
-                assert output.pulses==1, 'Pending Space must precede expensive CV'
+                assert output.pulses==int(not during_cv)
             self.first=False
-            return Measurement(timestamp,None,0,None,None,(),'NO_PROMPT')
+            return Measurement(timestamp,(160,162.5),.99,None,None,(),'NO_TARGET')
     monkeypatch.setattr(runtime,'Engine',ArmedEngine)
     monkeypatch.setattr(runtime,'PortalCapture',Capture)
     monkeypatch.setattr(runtime,'Detector',Detector)
@@ -140,7 +140,7 @@ def test_due_timer_runs_before_replanning_the_next_frame(monkeypatch,tmp_path,du
     monkeypatch.setattr(vd_input,'SpaceOutput',lambda:output)
     result=runtime.run_session(seconds=.025,synthetic=False,fps=60,directory=tmp_path/'priority',
         lead_seconds=0,lead_uncertainty=0,physical=True,recording=False,video_recording=False)
-    assert result['physical_presses']==output.pulses==1
+    assert result['physical_presses']==output.pulses==int(not during_cv)
 
 
 def test_overdue_great_timer_still_presses_immediately_without_aiming_good():

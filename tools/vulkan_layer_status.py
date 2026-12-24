@@ -16,6 +16,17 @@ HEADER_FORMAT = "=IIIIIIQQQfIIIIIII64sIIIIIII4xQQQQQQ80s"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 
 
+def default_vulkan_dir() -> Path:
+    """Resolve the active launcher profile while keeping Sober as fallback."""
+    layer_dir = os.environ.get("VD_LAYER_DIR")
+    if layer_dir:
+        return Path(layer_dir).expanduser()
+    quadra_dir = os.environ.get("VD_QUADRA_VULKAN_DIR")
+    if quadra_dir:
+        return Path(quadra_dir).expanduser()
+    return _home_directory() / SOBER_VULKAN_DIR
+
+
 def _decode_header(data: bytes):
     if len(data) < HEADER_SIZE:
         return None
@@ -71,11 +82,21 @@ def _decode_header(data: bytes):
 
 
 def read_shm_header(shm_path: Path):
-    if not shm_path.exists():
-        return None
     try:
-        with open(shm_path, "rb") as f:
-            return _decode_header(f.read(HEADER_SIZE))
+        with shm_path.open("rb", buffering=0) as f:
+            for _ in range(3):
+                f.seek(20)
+                first = f.read(4)
+                if len(first) < 4 or int.from_bytes(first, sys.byteorder) & 1:
+                    continue
+                f.seek(0)
+                data = f.read(HEADER_SIZE)
+                f.seek(20)
+                if first == data[20:24] == f.read(4):
+                    return _decode_header(data)
+            return None
+    except FileNotFoundError:
+        return None
     except Exception as exc:
         return {"error": str(exc)}
 
@@ -196,7 +217,7 @@ def main():
     args = parser.parse_args()
     if args.dir is None:
         try:
-            args.dir = _home_directory() / SOBER_VULKAN_DIR
+            args.dir = default_vulkan_dir()
         except RuntimeError:
             parser.error("Cannot resolve the home directory. Specify the capture directory with --dir.")
     if args.watch:

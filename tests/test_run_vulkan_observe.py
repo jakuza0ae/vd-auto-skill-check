@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
 RUN_VULKAN = PROJECT / "run-vulkan.py"
@@ -41,6 +42,22 @@ def test_observe_mode_disables_physical_input_and_learning(monkeypatch, tmp_path
     assert seen["learn_lead"] is False
     assert seen["capture_source"] == "vulkan"
     assert seen["synthetic"] is False
+    assert seen["capture_factory"]().ui_scale == 1.0
+
+
+def test_configured_scale_reaches_vulkan_reader_through_observe_cli(monkeypatch):
+    module = load_module()
+    cameras = []
+    monkeypatch.setattr(module.runtime, "run_session",
+                        lambda **options: cameras.append(options["capture_factory"]()) or {})
+    module.main(["--observe", "--ui-scale", "1.25"])
+
+    assert len(cameras) == 1
+    assert cameras[0].ui_scale == 1.25
+    assert cameras[0].roi[2:] == (256, 256)
+    with pytest.raises(SystemExit) as exc:
+        module.main(["--observe", "--ui-scale", "nan"])
+    assert exc.value.code == 2
 
 
 def test_ctrl_c_prints_saved_manifest_summary(monkeypatch, tmp_path, capsys):
@@ -73,3 +90,25 @@ def test_ctrl_c_prints_saved_manifest_summary(monkeypatch, tmp_path, capsys):
     assert '"measurement_reasons"' in output
     assert '"OK": 12' in output
     assert '"detector_ui_scale": 1.0' in output
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_vulkan_does_not_write_final_summary_to_stalled_console(
+        monkeypatch, tmp_path, capsys, interrupted):
+    module = load_module()
+    recording = tmp_path/'rec'
+    result = {'performance': {'console_events': {'stalled': True}}}
+
+    def fake_run_session(**_):
+        if interrupted:
+            recording.mkdir()
+            (recording/'manifest.json').write_text(json.dumps(result))
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(module.runtime, 'run_session', fake_run_session)
+    module.main(['--observe', '--recording', str(recording)])
+
+    output = capsys.readouterr().out.splitlines()
+    assert len(output) == 1
+    assert output[0].startswith('OBSERVE Vulkan')

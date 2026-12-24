@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import time
+import os
 
 
 def sample(status_path, output, seconds):
@@ -30,7 +31,8 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output',type=Path)
     parser.add_argument('--seconds',type=float,default=60)
-    parser.add_argument('--status',type=Path,default=Path.home()/'.var/app/org.vinegarhq.Sober/data/vulkan/vd_layer_status.json')
+    default_dir = Path(os.environ['VD_LAYER_DIR']).expanduser() if os.environ.get('VD_LAYER_DIR') else Path.home()/'.var/app/org.vinegarhq.Sober/data/vulkan'
+    parser.add_argument('--status',type=Path,default=default_dir/'vd_layer_status.json')
     args=parser.parse_args()
     if not 0<args.seconds<=3600:
         parser.error('--seconds must be in (0, 3600]')

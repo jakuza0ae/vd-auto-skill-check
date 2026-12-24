@@ -10,12 +10,6 @@ if [[ ! -x "$python_bin" ]]; then
   python_bin="$(command -v python3)"
 fi
 
-if [[ ! -s "$shm_path" ]]; then
-  printf '%s\n' 'Vulkan capture не найден. Sober не будет перезапущен автоматически.' >&2
-  printf '%s\n' 'Закрой обычный Sober вручную и один раз запусти ./start-vulkan-sober.sh.' >&2
-  exit 2
-fi
-
 if ! "$python_bin" - "$project_dir" "$shm_path" <<'PY'
 import sys
 import time
@@ -24,24 +18,32 @@ from pathlib import Path
 project_dir = Path(sys.argv[1])
 shm_path = Path(sys.argv[2])
 sys.path.insert(0, str(project_dir))
-from tools.vulkan_layer_status import read_shm_header
+from tools.vulkan_layer_status import HEADER_SIZE, read_shm_header
 
-first = read_shm_header(shm_path)
-if not first or "error" in first:
-    raise SystemExit(1)
-if first.get("version") != 3:
-    print("Нужен обновлённый Vulkan layer v3. Перезапусти Sober вручную через ./start-vulkan-sober.sh.",file=sys.stderr)
-    raise SystemExit(1)
-first_present = first.get("last_present_ns",0)
-time.sleep(1.1)
-second = read_shm_header(shm_path)
-if not second or "error" in second:
-    raise SystemExit(1)
-raise SystemExit(0 if second.get("last_present_ns",0)>first_present else 1)
+active = 1 << 0
+capture_ready = (1 << 1) | (1 << 2)
+deadline = time.monotonic() + 3.5
+while True:
+    header = read_shm_header(shm_path)
+    if not header or "error" in header:
+        message = "Общий буфер Vulkan ещё не создан или недоступен."
+    elif header["version"] != 3 or header["struct_size"] != HEADER_SIZE:
+        message = f"Несовместимый буфер Vulkan: v{header['version']}, размер заголовка {header['struct_size']}."
+    elif not header["status_flags"] & active:
+        message = "Прежний Vulkan-процесс завершил захват. Новый ещё не опубликовал кадры."
+    elif header["status_flags"] & capture_ready != capture_ready:
+        message = "Vulkan работает, но захват текущего окна ещё недоступен."
+    elif header["frame_count"] > 0 and 0 <= time.monotonic_ns() - header["last_present_ns"] <= 2_000_000_000:
+        raise SystemExit(0)
+    else:
+        message = "Vulkan layer v3 доступен, но новых кадров пока нет."
+    if time.monotonic() >= deadline:
+        print(message, file=sys.stderr)
+        raise SystemExit(1)
+    time.sleep(.1)
 PY
 then
-  printf '%s\n' 'Vulkan layer устарел или не показывает новые кадры. Sober не трогаю.' >&2
-  printf '%s\n' 'Если Sober был открыт обычным способом, закрой его вручную и запусти ./start-vulkan-sober.sh один раз.' >&2
+  printf '%s\n' 'Проверь, что Sober открыт через ./start-vulkan-sober.sh и окно игры рисует кадры.' >&2
   exit 2
 fi
 

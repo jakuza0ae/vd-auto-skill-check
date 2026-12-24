@@ -43,9 +43,18 @@ def rescore_landings(directory, events):
                 generation=row.get('state',{}).get('generation')
                 observer=observers.get(generation)
                 m=row.get('state',{}).get('measurement')
-                if observer is None or not m or row['decision_time']<keys[generation]['at']:
+                ending=endings.get(generation)
+                if observer is None or not m or ending is None or row.get('held') is False:
                     continue
-                if not -.002<=row['decision_time']-m['timestamp']<=.080:
+                timing=row['state'].get('measurement_timing') or {}
+                if timing.get('applied') is False:
+                    continue
+                observed_at=timing.get('observed_at',row['decision_time'])
+                # An idle frame may still carry the generation of a closed
+                # check. Live observation no longer sees those measurements.
+                if not keys[generation]['at']<=observed_at<=ending['at']:
+                    continue
+                if not -.002<=observed_at-m['timestamp']<=.080:
                     observer.tainted='STALE_FRAME'
                 observer.feed(Measurement(m['timestamp'],tuple(m['center']) if m['center'] else None,
                     m['prompt_score'],Arc(**m['great']) if m['great'] else None,

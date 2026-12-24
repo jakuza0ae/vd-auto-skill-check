@@ -2,13 +2,16 @@
 #include <cassert>
 
 namespace {
-int submits=0,presents=0,waits=0,destroyed_semaphores=0;
+int submits=0,presents=0,waits=0,destroyed_semaphores=0,capture_records=0;
 bool drained=false;
 std::atomic<bool> fence_observed{false};
 VkResult submit_result=VK_SUCCESS,ready_result=VK_NOT_READY;
 VkSemaphore original=reinterpret_cast<VkSemaphore>(44);
 VkSemaphore last_wait=VK_NULL_HANDLE;
-VkResult VKAPI_CALL reset_pool(VkDevice,VkCommandPool,VkCommandPoolResetFlags) { return VK_SUCCESS; }
+VkResult VKAPI_CALL reset_pool(VkDevice,VkCommandPool,VkCommandPoolResetFlags) {
+    ++capture_records;
+    return VK_SUCCESS;
+}
 VkResult VKAPI_CALL begin_cmd(VkCommandBuffer,const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
 VkResult VKAPI_CALL end_cmd(VkCommandBuffer) { return VK_SUCCESS; }
 VkResult VKAPI_CALL reset_fences(VkDevice,uint32_t,const VkFence*) { return VK_SUCCESS; }
@@ -33,6 +36,19 @@ VkResult VKAPI_CALL idle(VkDevice) { drained=true; return VK_SUCCESS; }
 void VKAPI_CALL destroy_sem(VkDevice,VkSemaphore,const VkAllocationCallbacks*) { assert(drained); ++destroyed_semaphores; }
 void VKAPI_CALL destroy_swapchain(VkDevice,VkSwapchainKHR,const VkAllocationCallbacks*) {}
 void VKAPI_CALL destroy_device(VkDevice,const VkAllocationCallbacks*) { assert(drained); }
+int swapchain_create_calls=0;
+VkResult VKAPI_CALL create_swapchain(VkDevice,const VkSwapchainCreateInfoKHR *info,
+    const VkAllocationCallbacks*,VkSwapchainKHR *out) {
+    ++swapchain_create_calls;
+    if (info->oldSwapchain) {
+        const auto &retired=g_swapchains.at(info->oldSwapchain);
+        assert(!retired.capture_supported && !retired.lifetime->load());
+        assert(!(g_shm_header->status_flags & VD_STATUS_PIXELS_READY));
+    }
+    if (info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) return VK_ERROR_INITIALIZATION_FAILED;
+    *out=reinterpret_cast<VkSwapchainKHR>(123);
+    return VK_SUCCESS;
+}
 
 // --- brightness mocks: every create returns a fresh fake handle ---
 uintptr_t next_handle=5000;
@@ -40,6 +56,8 @@ template<class T> VkResult make(T *out) { *out=reinterpret_cast<T>(++next_handle
 struct BrightSubmit { std::vector<VkSemaphore> waits; VkSemaphore signal; };
 std::vector<BrightSubmit> bright_submits;
 VkResult bright_submit_result=VK_SUCCESS;
+int bright_records=0;
+float recorded_detail=-1.0f;
 VkResult VKAPI_CALL submit2(VkQueue,uint32_t,const VkSubmitInfo *info,VkFence) {
     bright_submits.push_back({{info->pWaitSemaphores,info->pWaitSemaphores+info->waitSemaphoreCount},info->pSignalSemaphores[0]});
     // Capture submits signal present_semaphores (200..); the effect signals its own semaphore.
@@ -87,7 +105,10 @@ void install_bright_mocks(DeviceData *d) {
     d->vkCmdEndRenderPass=[](VkCommandBuffer){};
     d->vkCmdBindPipeline=[](VkCommandBuffer,VkPipelineBindPoint,VkPipeline){};
     d->vkCmdBindDescriptorSets=[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
-    d->vkCmdPushConstants=[](VkCommandBuffer,VkPipelineLayout,VkShaderStageFlags,uint32_t,uint32_t,const void*){};
+    d->vkCmdPushConstants=[](VkCommandBuffer,VkPipelineLayout,VkShaderStageFlags,uint32_t,uint32_t,const void *data){
+        ++bright_records;
+        recorded_detail=static_cast<const BrightPush *>(data)->detail;
+    };
     d->vkCmdSetViewport=[](VkCommandBuffer,uint32_t,uint32_t,const VkViewport*){};
     d->vkCmdSetScissor=[](VkCommandBuffer,uint32_t,uint32_t,const VkRect2D*){};
     d->vkCmdDraw=[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){};
@@ -95,7 +116,30 @@ void install_bright_mocks(DeviceData *d) {
 }
 }
 
-int main() {
+int main(int argc,char **argv) {
+    assert(argc==2);
+    InstanceData host_instance{};
+    host_instance.vkGetPhysicalDeviceMemoryProperties=[](VkPhysicalDevice,VkPhysicalDeviceMemoryProperties *props) {
+        constexpr auto visible=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        constexpr auto coherent=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr auto cached=VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        props->memoryTypeCount=6;
+        props->memoryTypes[0].propertyFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        props->memoryTypes[1].propertyFlags=visible;
+        props->memoryTypes[2].propertyFlags=visible|cached;
+        props->memoryTypes[3].propertyFlags=visible|coherent;
+        props->memoryTypes[4].propertyFlags=visible|coherent|cached;
+        props->memoryTypes[5].propertyFlags=visible|coherent|cached;
+    };
+    DeviceData host_device{};
+    host_device.instance_data=&host_instance;
+    bool coherent=false;
+    assert(find_host_memory_type(&host_device,0x3f,&coherent)==4 && coherent);
+    assert(find_host_memory_type(&host_device,0x2f,&coherent)==5 && coherent);
+    assert(find_host_memory_type(&host_device,0x0f,&coherent)==3 && coherent);
+    assert(find_host_memory_type(&host_device,0x07,&coherent)==1 && !coherent);
+    assert(find_host_memory_type(&host_device,0x01,&coherent)==UINT32_MAX);
+
     PresentTiming timing;
     for (uint64_t at : {1000000ULL,2000000ULL,18000000ULL,318000000ULL}) timing.observe(at);
     assert(timing.samples==3 && timing.sum_ns==317000000ULL && timing.max_ns==300000000ULL);
@@ -108,6 +152,7 @@ int main() {
     std::array<uint8_t,VD_CAPTURE_MAX_BYTES> pixels{};
     g_shm_header=&header;
     g_shm_pixels=pixels.data();
+    g_shm_owned.store(true);
     auto device=std::make_unique<DeviceData>();
     device->device=reinterpret_cast<VkDevice>(1);
     device->vkResetCommandPool=reset_pool;
@@ -163,7 +208,7 @@ int main() {
         assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
         assert(last_wait==sc.present_semaphores[image]);
     }
-    assert(submits==3 && presents==3 && waits==0);
+    assert(submits==3 && presents==3 && waits==0 && capture_records==3);
     image=0;
     assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
     assert(submits==3 && last_wait==original && waits==0);
@@ -172,52 +217,75 @@ int main() {
     std::unique_lock<std::mutex> publication_block(g_shm_mutex);
     std::thread worker(capture_worker,q);
     while (!fence_observed.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {
+        std::lock_guard<std::mutex> lock(q->capture_mutex);
+        assert(q->captures[2].publishing);
+        assert(!q->captures[0].pending && !q->captures[1].pending);
+    }
     assert(g_state_mutex.try_lock());
     g_state_mutex.unlock();
-    // A blocked pixel publication must never block the game's presentation.
+    // An occupied publication slot leaves the other two slots available for capture.
     assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
-    assert(last_wait==original && submits==3);
+    assert(last_wait==sc.present_semaphores[0] && submits==4 && capture_records==3);
+    q->request_stop();
     publication_block.unlock();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    q->stopping.store(true);
     worker.join();
-    assert(header.source_present_id==3 && header.swapchain_generation==1);
+    assert(header.source_present_id==3 && header.swapchain_generation==1 && header.roi_capture_count==1);
     assert(header.roi_capture_timestamp_ns<=header.copy_completed_ns);
     assert(header.copy_completed_ns<=header.published_ns);
     assert(pixels[0]==73);
     assert(waits==0);
-    for (auto &c:q->captures) assert(!c.pending);
+    assert(q->captures[0].pending);
+    for (auto &c:q->captures) assert(!c.publishing);
 
     // A free staging slot does not determine the presentation semaphore.
     assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
-    assert(last_wait==sc.present_semaphores[0] && submits==4);
+    assert(last_wait==sc.present_semaphores[0] && submits==5 && capture_records==4);
     control[1]=0;
     assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
-    assert(last_wait==original && submits==4);
+    assert(last_wait==original && submits==5);
     control[1]=get_time_ns()+2000000000ULL;
     submit_result=VK_ERROR_DEVICE_LOST;
     assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
-    assert(last_wait==original && submits==5);
+    assert(last_wait==original && submits==6);
     submit_result=VK_SUCCESS;
     ready_result=VK_ERROR_DEVICE_LOST;
     q->stopping.store(false);
     std::thread lost_worker(capture_worker,q);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    q->stopping.store(true);
+    q->request_stop();
     lost_worker.join();
     assert(!q->captures[0].pending && q->captures[0].permanently_disabled);
     assert(header.source_present_id==3);
 
+    InstanceData instance;
+    instance.vkGetPhysicalDeviceSurfaceCapabilitiesKHR=[](VkPhysicalDevice,VkSurfaceKHR,VkSurfaceCapabilitiesKHR *caps) {
+        caps->supportedUsageFlags=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        return VK_SUCCESS;
+    };
+    d->instance_data=&instance;
+    d->vkCreateSwapchainKHR=create_swapchain;
+    VkSwapchainCreateInfoKHR create_info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    create_info.oldSwapchain=sc.swapchain;
+    create_info.imageFormat=sc.format;
+    create_info.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkSwapchainKHR new_swapchain=VK_NULL_HANDLE;
+    assert(vd_vkCreateSwapchainKHR(d->device,&create_info,nullptr,&new_swapchain)==VK_ERROR_INITIALIZATION_FAILED);
+    assert(swapchain_create_calls==1);
+    CaptureResources retired=q->captures[0];
+    retired.source_present_id=999;
+    publish_roi(retired,get_time_ns());
+    assert(header.source_present_id==3 && !(header.status_flags & VD_STATUS_PIXELS_READY));
+    assert(vd_vkQueuePresentKHR(queue_handle,&info)==VK_SUCCESS);
+    assert(submits==6 && last_wait==original);
+
     // Old semaphores survive recreation; pending copies drain at teardown only.
-    q->captures[2].pending=true;
-    q->captures[2].swapchain=sc.swapchain;
+    q->captures[0].pending=true;
+    q->captures[0].swapchain=sc.swapchain;
     vd_vkDestroySwapchainKHR(d->device,sc.swapchain,nullptr);
     assert(waits==1 && destroyed_semaphores==0);
     assert(g_swapchains.empty());
     assert(!sc.lifetime->load());
-    CaptureResources retired=q->captures[2];
-    retired.source_present_id=999;
     publish_roi(retired,get_time_ns());
     assert(header.source_present_id==3 && pixels[0]==73);
     SwapchainInfo replacement;
@@ -227,6 +295,11 @@ int main() {
     publish_roi(retired,get_time_ns());
     assert(header.source_present_id==999 && header.swapchain_generation==2);
     assert(d->retired_present_semaphores.size()==3);
+    // An initial creation still permits the original unmodified fallback.
+    create_info.oldSwapchain=VK_NULL_HANDLE;
+    assert(vd_vkCreateSwapchainKHR(d->device,&create_info,nullptr,&new_swapchain)==VK_SUCCESS);
+    assert(swapchain_create_calls==3);
+    vd_vkDestroySwapchainKHR(d->device,new_swapchain,nullptr);
     VkDevice handle=d->device;
     vd_vkDestroyDevice(handle,nullptr);
     assert(drained && destroyed_semaphores==3 && g_queues.empty());
@@ -291,6 +364,7 @@ int main() {
     assert(bright_submits[0].waits==std::vector<VkSemaphore>{original} && bright_submits[0].signal==sc2.present_semaphores[0]);
     assert(bright_submits[1].waits==std::vector<VkSemaphore>{sc2.present_semaphores[0]});
     assert(last_wait==bright_submits[1].signal && last_wait!=sc2.present_semaphores[0]);
+    assert(bright_records==1);
     // Effect off (outside VD): no extra submit, capture unchanged.
     g_bright_active.store(false);
     image=1;
@@ -303,18 +377,40 @@ int main() {
     assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
     assert(bright_submits.size()==4 && bright_submits[3].waits==std::vector<VkSemaphore>{original});
     assert(last_wait==bright_submits[3].signal);
+    assert(bright_records==2);
+
+    const int fence_waits_before=waits;
+    image=0;
+    control[1]=get_time_ns()+2000000000ULL;
+    q2->captures[0].pending=false;
+    ready_result=VK_NOT_READY;
+    assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
+    assert(waits==fence_waits_before && bright_records==2);
+    assert(bright_submits.size()==5 && last_wait==sc2.present_semaphores[0]);
+
+    control[1]=0;
+    ready_result=VK_SUCCESS;
+    VkSemaphore other_queue_signal=VK_NULL_HANDLE;
+    assert(!bright_before_present(reinterpret_cast<VkQueue>(14),q2,&info,{},&other_queue_signal));
+    assert(other_queue_signal==VK_NULL_HANDLE && bright_submits.size()==5);
+    assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
+    assert(bright_submits.size()==6 && bright_records==2);
+    g_bright_detail.store(0.0f);
+    assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
+    assert(bright_submits.size()==7 && bright_records==3 && recorded_detail==0.0f);
+    assert(waits==fence_waits_before);
+
     // Effect submit failure fails open: present waits on the capture and the effect stays off.
     control[1]=get_time_ns()+2000000000ULL;
     bright_submit_result=VK_ERROR_DEVICE_LOST;
     q2->captures[0].pending=false;
     image=0;
-    const int fence_waits_before=waits;
     assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
-    assert(waits==fence_waits_before+1);  // frame 0 effect was in flight
-    assert(bright_submits.size()==6 && last_wait==sc2.present_semaphores[0]);
+    assert(waits==fence_waits_before && bright_records==3);
+    assert(bright_submits.size()==9 && last_wait==sc2.present_semaphores[0]);
     q2->captures[0].pending=false;
     assert(vd_vkQueuePresentKHR(queue2_handle,&info)==VK_SUCCESS);
-    assert(bright_submits.size()==7 && last_wait==sc2.present_semaphores[0]);
+    assert(bright_submits.size()==10 && last_wait==sc2.present_semaphores[0]);
     // Teardown: effect semaphores outlive the swapchain like the capture ones.
     const size_t retired_before=d2->retired_present_semaphores.size();
     vd_vkDestroySwapchainKHR(d2->device,sc2.swapchain,nullptr);
@@ -326,5 +422,47 @@ int main() {
 
     g_shm_header=nullptr;
     g_shm_pixels=nullptr;
+    g_shm_owned.store(false);
+
+    // A crashed producer may leave an odd seqlock in a file still mapped by
+    // the solver. Initialization must complete at a new even sequence.
+    const std::string path=std::string(argv[1])+"/vd_layer_shm.dat";
+    int stale=open(path.c_str(),O_RDWR|O_CREAT|O_EXCL,0600);
+    assert(stale>=0);
+    VdLayerShmHeader poisoned=header;
+    poisoned.sequence=31;
+    poisoned.status_flags|=VD_STATUS_PIXELS_READY;
+    assert(write(stale,&poisoned,sizeof(poisoned))==sizeof(poisoned));
+    assert(flock(stale,LOCK_EX|LOCK_NB)==0);
+    assert(setenv("VD_LAYER_DIR",argv[1],1)==0);
+    assert(setenv("VD_CAPTURE_ENABLE","1",1)==0);
+    assert(setenv("VD_BRIGHT_ENABLE","0",1)==0);
+    unsetenv("DISABLE_VD_LAYER");
+    init_layer_runtime();
+    SwapchainInfo takeover{};
+    takeover.width=1920;
+    takeover.height=1080;
+    takeover.capture_supported=true;
+    assert(!claim_capture_shm(get_time_ns(),takeover));
+    assert(g_capture_enabled && !g_shm_owned.load() && g_shm_header==nullptr);
+    close(stale);
+    assert(claim_capture_shm(get_time_ns(),takeover));
+    assert(g_shm_header!=nullptr && g_shm_header->sequence==34);
+    assert(g_shm_header->magic==VD_LAYER_SHM_MAGIC && !(g_shm_header->status_flags&VD_STATUS_PIXELS_READY));
+    assert(g_shm_header->roi_capture_count==0 && g_shm_header->init_timestamp_ns!=0);
+    const int competing=open(path.c_str(),O_RDWR);
+    assert(competing>=0);
+    assert(flock(competing,LOCK_EX|LOCK_NB)!=0 && errno==EWOULDBLOCK);
+    const uint64_t old_epoch=g_shm_header->init_timestamp_ns;
+    const auto last_instance=reinterpret_cast<VkInstance>(71);
+    g_instances[reinterpret_cast<void *>(last_instance)]=std::make_unique<InstanceData>();
+    vd_vkDestroyInstance(last_instance,nullptr);
+    assert(g_shm_header==nullptr && !g_shm_owned.load());
+    assert(flock(competing,LOCK_EX|LOCK_NB)==0);
+    close(competing);
+    assert(claim_capture_shm(get_time_ns(),takeover));
+    assert(g_shm_header->init_timestamp_ns>old_epoch && g_shm_header->sequence==38);
+    release_capture_shm();
+
     puts("async capture contract: PASS (saturation, semaphore routing, lease expiry, timestamps, device loss, teardown, brightness chain)");
 }

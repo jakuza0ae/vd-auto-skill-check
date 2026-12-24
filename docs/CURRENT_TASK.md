@@ -5,6 +5,9 @@
   Quadra launchers and the replay benchmark. Local recordings stay private.
 - A clean export passed 580 Python, 4 native layer and 4 simulator tests.
   One Win32 test and two opt-in Flatpak checks were skipped on Linux.
+- The first Windows run failed in two Vulkan hold tests. They now substitute
+  the input backend before import in `tests/test_rare_miss_regressions.py`.
+  Both pass with `evdev` unavailable. The runtime is unchanged by this fix.
 - Use the Windows package verification run for this commit and the matching
   GitHub release assets. In-game center accuracy still requires live evidence.
 

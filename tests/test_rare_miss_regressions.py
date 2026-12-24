@@ -2,6 +2,7 @@ from contextlib import nullcontext
 from concurrent.futures import Future
 from dataclasses import asdict
 import json
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -307,6 +308,12 @@ def test_blocked_vulkan_fallback_waits_for_the_new_frame(monkeypatch, tmp_path, 
         assert claims[0]['plan']['timing_mode'] == 'LAST_CHANCE'
 
 
+def _mock_vulkan_input(monkeypatch, mouse, output):
+    # Replace the backend before its lazy import so Windows never needs evdev.
+    monkeypatch.setitem(sys.modules, 'vd.input', SimpleNamespace(
+        MouseMonitor=lambda: nullcontext(mouse), SpaceOutput=lambda: nullcontext(output)))
+
+
 @pytest.mark.parametrize('case', ['retime', 'slow_cv', 'ring_lost', 'reheld',
                                   'late_submit', 'new_source_at_deadline', 'post_cv_stats'])
 def test_vulkan_runtime_services_timer_during_cv(monkeypatch, tmp_path, capsys, case):
@@ -427,8 +434,6 @@ def test_vulkan_runtime_services_timer_during_cv(monkeypatch, tmp_path, capsys, 
     monkeypatch.setattr(runtime, 'Detector', Detector)
     monkeypatch.setattr(runtime, 'ThreadPoolExecutor', Worker)
     if case=='reheld':
-        from vd import input as vd_input
-
         mouse = SimpleNamespace(lock=threading.RLock(),
             snapshot=lambda: SimpleNamespace(held=True, healthy=True,
                                              hold_epoch=int(clock.now>=1.045)))
@@ -437,8 +442,7 @@ def test_vulkan_runtime_services_timer_during_cv(monkeypatch, tmp_path, capsys, 
             pytest.fail('The timer existed before the current LMB hold')
 
         output = SimpleNamespace(error=None, pulse=pulse)
-        monkeypatch.setattr(vd_input, 'MouseMonitor', lambda: nullcontext(mouse))
-        monkeypatch.setattr(vd_input, 'SpaceOutput', lambda: nullcontext(output))
+        _mock_vulkan_input(monkeypatch, mouse, output)
     result = runtime.run_session(seconds=.09, synthetic=False, fps=60, directory=tmp_path,
         lead_seconds=0, lead_uncertainty=0, recording=False, capture_source='vulkan',
         capture_factory=lambda: nullcontext(capture), physical=case=='reheld')
@@ -520,8 +524,6 @@ def test_runtime_bounds_busy_publication_retries(monkeypatch, tmp_path, capsys, 
     monkeypatch.setattr(runtime, 'Detector', Detector)
 
     if case=='released':
-        from vd import input as vd_input
-
         class Mouse:
             lock = threading.RLock()
 
@@ -534,8 +536,7 @@ def test_runtime_bounds_busy_publication_retries(monkeypatch, tmp_path, capsys, 
             def pulse(self):
                 pytest.fail('A later LMB hold cannot inherit the blocked timer')
 
-        monkeypatch.setattr(vd_input, 'MouseMonitor', lambda: nullcontext(Mouse()))
-        monkeypatch.setattr(vd_input, 'SpaceOutput', lambda: nullcontext(Output()))
+        _mock_vulkan_input(monkeypatch, Mouse(), Output())
 
     result = runtime.run_session(seconds=.25, synthetic=False, fps=60,
         directory=tmp_path, lead_seconds=0, lead_uncertainty=0, recording=False,
